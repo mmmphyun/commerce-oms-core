@@ -32,6 +32,11 @@ class Settings(BaseSettings):
     # Lease 만료 전까지 중복 요청을 PROCESSING으로 차단하는 기본 시간(초)
     idempotency_lease_seconds: int = 30
 
+    # 채널별 웹훅 HMAC-SHA256 서명 검증 시크릿(로컬/테스트 기본값, 운영 환경은 env 주입 필수)
+    webhook_secret_coupang: str = "dev-coupang-webhook-secret"
+    webhook_secret_smartstore: str = "dev-smartstore-webhook-secret"
+    webhook_secret_own_mall: str = "dev-own-mall-webhook-secret"
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

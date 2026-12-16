@@ -26,6 +26,13 @@ class InvalidTenantHeaderError(AppError):
         super().__init__(status_code=400, code="INVALID_TENANT_ID", detail=detail)
 
 
+class UnauthorizedError(AppError):
+    """웹훅 HMAC 서명 누락 또는 위조 시 발생."""
+
+    def __init__(self, detail: str = "Unauthorized webhook signature") -> None:
+        super().__init__(status_code=401, code="UNAUTHORIZED", detail=detail)
+
+
 class NotFoundError(AppError):
     """요청한 테넌트 범위 내 리소스를 찾지 못한 경우 발생."""
 
