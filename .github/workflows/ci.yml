@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: oms
+          POSTGRES_PASSWORD: oms_dev_pw
+          POSTGRES_DB: commerce_oms
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U oms -d commerce_oms"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+      minio:
+        image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+        command: server /data --console-address ":9001"
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd="curl -sf http://localhost:9000/minio/health/live"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://oms:oms_dev_pw@localhost:5432/commerce_oms
+      MINIO_INTERNAL_ENDPOINT: http://localhost:9000
+      MINIO_PUBLIC_ENDPOINT: http://localhost:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: oms-settlements
+      MINIO_REGION: us-east-1
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Run Ruff format check
+        run: uv run ruff format --check src tests
+
+      - name: Run Ruff lint
+        run: uv run ruff check src tests
+
+      - name: Run unit tests
+        run: uv run pytest tests/unit -v
