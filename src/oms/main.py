@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict
 from oms.core.config import Settings, get_settings
 from oms.core.db import create_engine_from_settings, create_session_factory
 from oms.core.exceptions import register_exception_handlers
+from oms.modules.orders.router import router as orders_router
 
 
 class HealthResponse(BaseModel):
@@ -26,6 +27,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = create_engine_from_settings(resolved)
+        app.state.settings = resolved
         app.state.engine = engine
         app.state.session_factory = create_session_factory(engine)
         try:
@@ -34,7 +36,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await engine.dispose()
 
     app = FastAPI(title=resolved.app_name, version="0.1.0", lifespan=lifespan)
+    app.state.settings = resolved
     register_exception_handlers(app)
+    app.include_router(orders_router)
 
     @app.get("/health", response_model=HealthResponse, tags=["system"])
     async def health() -> HealthResponse:

@@ -67,6 +67,9 @@ jobs:
       - name: Run Ruff lint
         run: uv run ruff check src tests alembic
 
+      - name: Run module boundary lint (import-linter)
+        run: uv run lint-imports
+
       - name: Run Alembic migrations
         run: uv run alembic upgrade head
 

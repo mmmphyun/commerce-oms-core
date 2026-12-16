@@ -1,6 +1,6 @@
 # `commerce-oms-core` 핵심 아키텍처 및 CS 개념 정리
 
-본 문서는 설계 확정 과정에서 문답으로 검증한 6개 핵심 개념의 저수준 동작 원리와 트레이드오프를 정리합니다.
+본 문서는 `commerce-oms-core`의 핵심 설계 결정과 저수준 동작 원리·트레이드오프를 정리한 아키텍처 기술 레퍼런스입니다.
 
 ---
 
@@ -161,3 +161,37 @@
 - **PostgreSQL 프로세스 모델과 풀 상한 트레이드오프**:
   - PostgreSQL은 커넥션 1개당 백엔드 OS 프로세스 1개(`fork()`)를 할당합니다. 커넥션 풀을 무작정 크게 잡으면 동시 부하 시 OS 컨텍스트 스위칭과 내부 `LWLock` 경합이 폭증해 오히려 처리량과 p99 지연이 악화됩니다.
 - **실측 기반 개편 계획**: 현재 `20 + 30`(최대 50 커넥션)은 초기 기준값입니다. Issue #6 동시 100건 FEFO 부하 테스트에서 비관적 락(`FOR UPDATE`)과 낙관적 락(`version` CAS)을 비교할 때 풀 점유와 p95/p99 지연을 함께 실측하고, 최적 풀 크기를 도출해 ADR에 반영할 계획입니다.
+
+---
+
+## Part 3: 다채널 주문 수집·웹훅 보안·동시 멱등성·모듈 경계 설계
+
+## 12. HTTP 원시 바이트(`raw_body`) HMAC-SHA256 검증 및 리플레이 경계
+
+- **원시 바이트(`raw_body`) 서명 필수성**: 외부 채널은 HTTP 요청 본문의 바이트 스트림 그대로 HMAC-SHA256 다이제스트를 생성합니다. 서버가 JSON을 `dict`로 파싱한 뒤 `json.dumps()`로 재직렬화하면 공백, 키 순서, 유니코드 이스케이프가 1바이트만 달라도 해시값이 완전히 달라져 정상 웹훅이 `401 Unauthorized`로 실패합니다. 따라서 `await request.body()`로 읽은 원시 바이트를 서명 검증에 직접 사용합니다.
+- **타이밍 부채널 방어(`hmac.compare_digest`)**: 일반 `==` 문자열 비교는 첫 불일치 바이트에서 즉시 `False`를 반환(Short-circuit)하므로 응답 시간 편차를 통계 분석해 서명을 1바이트씩 추론하는 타이밍 공격에 노출됩니다. `hmac.compare_digest`는 모든 바이트를 상수 시간(Constant-Time)에 XOR 비교해 부채널을 차단합니다.
+- **리플레이 공격(Replay Attack) 경계**: 동일 웹훅 패킷 재전송은 `(tenant_id, channel, external_order_id)` 유니크 멱등성으로 중복 적재를 막습니다. 다만 유효 시간 창 제한이 요구되는 외부 연동에서는 `X-Webhook-Timestamp` 헤더를 서명 대상에 결합해 허용 윈도우(예: 300초) 초과 요청을 거부하는 확장을 적용합니다.
+
+---
+
+## 13. `INSERT ... ON CONFLICT DO NOTHING`과 `READ COMMITTED` 동시 멱등성
+
+- **Check-Then-Act(TOCTOU) 한계**: `SELECT`로 존재 여부를 먼저 확인한 뒤 `INSERT`하면 동시 요청 2건(Tx A, Tx B)이 모두 미존재를 읽고 `INSERT`해 `UniqueViolation` 예외를 유발합니다.
+- **PostgreSQL 유니크 인덱스 대기 메커니즘**: `INSERT INTO orders ... ON CONFLICT (tenant_id, channel, external_order_id) DO NOTHING RETURNING id`는 인덱스 레벨에서 원자적으로 경쟁합니다.
+  - Tx A가 미커밋 상태에서 Tx B가 동일 키로 진입하면 PostgreSQL은 Tx A가 `COMMIT` 또는 `ROLLBACK`할 때까지 Tx B를 대기시킵니다.
+  - **Tx A 롤백 시**: Tx B가 대기에서 깨어나 정상 `INSERT`에 성공하고 `201 Created`를 반환합니다.
+  - **Tx A 커밋 시**: Tx B는 `None`을 반환받고 `await session.rollback()`으로 트랜잭션을 초기화한 뒤, 최신 커밋 스냅샷에서 `selectinload(Order.items)`로 기존 주문을 조회해 `200 OK`(`is_duplicate=true`)를 반환합니다.
+
+---
+
+## 14. `Protocol` 어댑터 패턴과 `import-linter` 정적 경계 강제
+
+- **구조적 서브타이핑(`typing.Protocol`)**: `ChannelOrderAdapter`를 `ABC` 상속 대신 `Protocol`로 정의해 구현체 간 상속 결합을 없앴습니다. 각 채널 어댑터(`COUPANG`, `SMARTSTORE`, `OWN_MALL`)는 자신의 페이로드를 공통 DTO `NormalizedOrder`로만 변환하며, 신규 채널 추가 시 어댑터와 레지스트리 1줄만 추가하면 서비스·라우터·DB 스키마 수정 없이 확장됩니다.
+- **정적 AST 경계 검증(`import-linter`)**: 모듈러 모놀리스의 아키텍처 부식(예: `oms.core`가 `oms.modules`를 역참조하거나 타 모듈 ORM을 직접 import하는 행위)은 코드 리뷰만으로 막기 어렵습니다. `import-linter`는 런타임 실행 없이 전체 소스의 AST `import` 그래프를 정적 분석해 금지 계약 위반 시 CI 빌드를 즉시 실패시킵니다.
+
+---
+
+## 15. 최대 잔여법 상한 보장과 `raw_payload` 최소 노출 분리
+
+- **정수 `divmod` 최대 잔여법의 상한 불변식**: 끝수 차액을 마지막 품목에 몰아주는 방식(Tail Residual)은 소액 품목이 마지막에 위치할 때 `allocated_coupon_amount > item_gross`가 되어 DB `CHECK` 제약을 위반할 수 있습니다. 반면 정수 `divmod(total_coupon * gross, total_gross)` 기반 최대 잔여법은 `total_coupon <= total_gross` 전제에서 `remainder > 0`인 품목에만 +1원을 배분하므로 모든 품목에서 `0 <= allocated <= gross`를 수학적으로 보장합니다.
+- **감사 추적과 API 응답 스키마 분리(OWASP API3)**: 장애 추적·재파싱 근거로 `orders.raw_payload`(JSONB)에는 채널 원본 JSON 전체를 저장하되, 외부 API 응답 모델 `OrderResponse`에서는 해당 필드를 의도적으로 제외해 불필요한 내부·개인정보 필드의 과다 노출을 차단합니다.

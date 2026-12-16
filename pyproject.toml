@@ -45,3 +45,9 @@ select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
 [tool.importlinter]
 root_package = "oms"
+
+[[tool.importlinter.contracts]]
+name = "Core must not depend on domain modules"
+type = "forbidden"
+source_modules = ["oms.core"]
+forbidden_modules = ["oms.modules"]
