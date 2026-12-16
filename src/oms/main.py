@@ -1,7 +1,12 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict
 
 from oms.core.config import Settings, get_settings
+from oms.core.db import create_engine_from_settings, create_session_factory
+from oms.core.exceptions import register_exception_handlers
 
 
 class HealthResponse(BaseModel):
@@ -17,10 +22,23 @@ class HealthResponse(BaseModel):
 def create_app(settings: Settings | None = None) -> FastAPI:
     """FastAPI 애플리케이션 인스턴스를 생성한다."""
     resolved = settings or get_settings()
-    app = FastAPI(title=resolved.app_name, version="0.1.0")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        engine = create_engine_from_settings(resolved)
+        app.state.engine = engine
+        app.state.session_factory = create_session_factory(engine)
+        try:
+            yield
+        finally:
+            await engine.dispose()
+
+    app = FastAPI(title=resolved.app_name, version="0.1.0", lifespan=lifespan)
+    register_exception_handlers(app)
 
     @app.get("/health", response_model=HealthResponse, tags=["system"])
     async def health() -> HealthResponse:
+        # DB I/O를 분리해 스토리지·DB 지연 시에도 이벤트 루프 생존 여부를 독립 계측한다.
         return HealthResponse(
             status="ok",
             service=resolved.app_name,
