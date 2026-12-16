@@ -1,0 +1,41 @@
+# minio/minio 및 minio/mc Docker Hub 공식 저장소 삭제로 인해 공개 포크 pgsty/minio 고정 태그 사용.
+# 버킷 초기화는 앱 시작/테스트 픽스처의 boto3 멱등 생성으로 일원화함.
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: commerce-oms-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-oms}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-oms_dev_pw}
+      POSTGRES_DB: ${POSTGRES_DB:-commerce_oms}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-oms} -d ${POSTGRES_DB:-commerce_oms}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    container_name: commerce-oms-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres_data:
+  minio_data:
