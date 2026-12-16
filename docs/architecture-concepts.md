@@ -104,3 +104,60 @@
 - PostgreSQL 스트리밍 복제는 기본적으로 비동기라 Primary와 Replica 사이에 **복제 지연(Replication Lag, 수 ms - 수백 ms)**이 존재합니다.
 - 주문 생성, FEFO 재고 차감, 멱등 결제, 부분 취소는 **강한 일관성(Read-Your-Own-Writes)**이 필수이므로 Replica에서 읽으면 Stale Read 정합성 오류가 발생합니다.
 - 복제 지연을 허용할 수 있는 작업은 월별 정산 CSV 배치 읽기뿐이므로, 2.5주 MVP에서는 단일 Primary 노드로 구현하고 정산 배치용 Read Replica 분리 전략은 ADR에 기록합니다.
+
+
+---
+
+## Part 2: PR #4 (`feat/schema-and-core`) 핵심 DB·인프라 개념
+
+## 7. 복합 외래키(Composite FK) 기반 테넌트 교차 참조 차단
+
+- **단일 FK의 IDOR 맹점**: 자식 테이블(`order_items`)이 `order_id -> orders(id)`만 참조하면, 애플리케이션 버그로 테넌트 B의 요청에 테넌트 A의 `order_id`가 전달되어도 DB 외래키 검증을 통과합니다.
+- **복합 FK 방어 원리**: 부모 테이블(`orders`, `inventory_lots`, `payment_transactions`)에 `UNIQUE (tenant_id, id)`를 선언하고, 자식 테이블이 `FOREIGN KEY (tenant_id, parent_id) REFERENCES parent(tenant_id, id)`를 참조하도록 강제합니다.
+- 이 구조에서는 `tenant_id`와 `parent_id` 쌍이 부모에 동시에 존재해야만 삽입을 허용하므로, 애플리케이션 버그가 발생해도 PostgreSQL 스토리지 계층이 즉시 `IntegrityError`로 교차 참조를 차단합니다.
+
+---
+
+## 8. PostgreSQL 부분 인덱스(Partial Index)와 실측 검증 경계
+
+### 8.1 현재 스키마의 인덱스 배치 현황
+- **부분 인덱스(Partial Index) 2곳**:
+  - `inventory_lots`: `idx_inventory_lots_fefo ON (tenant_id, sku, expires_at ASC, id ASC) WHERE available_qty > 0` — 재고가 `0`으로 소진된 과거 로트를 B-Tree에서 제외해 FEFO 탐색 대상과 Shared Buffers 점유를 줄입니다.
+  - `idempotency_keys`: `idx_idem_processing_lease ON (locked_until) WHERE status = 'PROCESSING'` — 완료된 99% 이상의 키를 제외하고 Lease 만료 복구 대상만 인덱싱합니다.
+- **일반 복합 인덱스 (접근 패턴 기반)**:
+  - `orders`: `(tenant_id, status, ordered_at DESC)` — 테넌트별 상태·최신순 주문 조회.
+  - `order_items` / `inventory_allocations`: `(tenant_id, order_id)`, `(tenant_id, order_item_id)`, `(tenant_id, lot_id)` — 주문 품목 조회 및 부분 취소 원로트 역추적.
+  - `settlement_ledger`: `(tenant_id, settlement_month, id ASC)` (월별 키셋·커서 CSV 스트리밍), `(tenant_id, journal_id)` (커밋 직전 대차일치 트리거 고속화).
+
+### 8.2 실측 여부 (설계 vs 검증 분리)
+- 현재 인덱스 배치는 **쿼리 액세스 패턴과 슬로우 쿼리 우려 지점을 기준으로 한 사전 예측 설계**이며, 아직 대량 데이터 대상 `EXPLAIN (ANALYZE, BUFFERS)` 실측은 수행하지 않았습니다.
+- **검증 계획**: Issue #6(동시 100건 FEFO 부하 테스트) 및 Issue #8(50,000행 월별 원장 CSV 스트리밍)에서 실제 실행 계획과 버퍼 히트율을 계측해 인덱스 효율을 검증합니다.
+
+---
+
+## 9. `DEFERRABLE INITIALLY DEFERRED` 제약 트리거
+
+- **일반 행 트리거의 한계**: 일반 `AFTER INSERT` 트리거는 `INSERT` 1건마다 즉시 실행됩니다. 복식 부기 분개는 최소 2-3행(예: `PG_RECEIVABLE` + `COUPON_EXPENSE` + `SALES_REVENUE`)을 순차 삽입하므로 1행째 삽입 직후 검사하면 무조건 차변과 대변이 불일치해 실패합니다.
+- **지연 제약 트리거 원리**: `CREATE CONSTRAINT TRIGGER ... AFTER INSERT ... DEFERRABLE INITIALLY DEFERRED`를 선언하면 PostgreSQL이 트리거 실행 시점을 개별 `INSERT`가 아닌 **트랜잭션 `COMMIT` 직전**으로 미룹니다.
+- 따라서 트랜잭션 내 모든 분개 행이 삽입된 뒤 `SUM(DEBIT) == SUM(CREDIT)`를 단 한 번 검증하고, 1원이라도 어긋나면 전체 트랜잭션을 롤백합니다.
+
+---
+
+## 10. `DELETE` 행 트리거 vs `TRUNCATE`의 PostgreSQL 내부 동작과 보안 경계
+
+- **성능 차이가 핵심이 아닌 이유**: 프로덕션 환경에서 `settlement_ledger`는 Append-only 원장이므로 `DELETE`뿐 아니라 `TRUNCATE`도 절대 호출하지 않습니다. `TRUNCATE`는 오직 `tests/conftest.py`에서 테스트 케이스 간 테이블을 초기화할 때만 사용합니다.
+- **PostgreSQL 내부 메커니즘 차이**:
+  - `DELETE`: MVCC 규칙에 따라 행마다 `xmax` 트랜잭션 ID를 마킹하고, `BEFORE/AFTER DELETE FOR EACH ROW` 트리거를 발동하며, Dead Tuple을 남겨 이후 `VACUUM` 정리가 필요합니다. 따라서 `trg_settlement_ledger_no_mutate` 트리거가 행 단위 `DELETE`를 차단합니다.
+  - `TRUNCATE`: 행을 스캔하거나 수정하지 않고 테이블 전체에 `ACCESS EXCLUSIVE` 락을 건 뒤 OS 레벨 데이터 파일(relfilenode)을 새 빈 파일로 교체합니다(`O(1)`). 행 단위(`FOR EACH ROW`) `DELETE` 트리거가 동작하지 않는 이유도 행을 읽지 않기 때문입니다.
+- **DevSecOps 보안 경계**: 애플리케이션이 사용하는 DB 계정이 `TRUNCATE` 권한을 가지면 SQL 인젝션이나 운영 실수로 원장을 통째로 비울 수 있습니다. 프로덕션 배포 시에는 DB 최소 권한 원칙에 따라 `REVOKE TRUNCATE ON settlement_ledger FROM app_user;`를 적용해 `TRUNCATE` 우회 자체를 차단해야 합니다.
+
+---
+
+## 11. 커넥션 풀 수명주기(`lifespan`, `pool_pre_ping`, `NullPool`)와 실측 튜닝 계획
+
+- **상주 웹 서버 vs 단발성 CLI 분리**:
+  - **FastAPI (`db.py`)**: 앱 시작 시 `lifespan`에서 `pool_size=20, max_overflow=30, pool_pre_ping=True` 풀을 생성해 TCP 소켓·인증 핸드셰이크 비용을 재사용합니다. 유휴 중 DB 재시작·방화벽 차단으로 끊긴 반개방(half-open) 소켓은 `pool_pre_ping=True`의 `SELECT 1` 사전 탐지로 걸러내며, 앱 종료 시 `engine.dispose()`로 소켓을 반환합니다.
+  - **Alembic (`env.py`)**: 마이그레이션 스크립트는 1회 실행 후 종료되므로 커넥션을 유지할 필요가 없어 `NullPool`을 사용합니다.
+- **PostgreSQL 프로세스 모델과 풀 상한 트레이드오프**:
+  - PostgreSQL은 커넥션 1개당 백엔드 OS 프로세스 1개(`fork()`)를 할당합니다. 커넥션 풀을 무작정 크게 잡으면 동시 부하 시 OS 컨텍스트 스위칭과 내부 `LWLock` 경합이 폭증해 오히려 처리량과 p99 지연이 악화됩니다.
+- **실측 기반 개편 계획**: 현재 `20 + 30`(최대 50 커넥션)은 초기 기준값입니다. Issue #6 동시 100건 FEFO 부하 테스트에서 비관적 락(`FOR UPDATE`)과 낙관적 락(`version` CAS)을 비교할 때 풀 점유와 p95/p99 지연을 함께 실측하고, 최적 풀 크기를 도출해 ADR에 반영할 계획입니다.
