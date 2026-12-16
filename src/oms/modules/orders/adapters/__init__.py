@@ -1,11 +1,13 @@
 from oms.core.exceptions import UnprocessableError
 from oms.modules.orders.adapters.base import ChannelOrderAdapter, ChannelType
 from oms.modules.orders.adapters.coupang import CoupangOrderAdapter
+from oms.modules.orders.adapters.own_mall import OwnMallOrderAdapter
 from oms.modules.orders.adapters.smartstore import SmartStoreOrderAdapter
 
 ADAPTER_REGISTRY: dict[ChannelType, ChannelOrderAdapter] = {
     "COUPANG": CoupangOrderAdapter(),
     "SMARTSTORE": SmartStoreOrderAdapter(),
+    "OWN_MALL": OwnMallOrderAdapter(),
 }
 
 
