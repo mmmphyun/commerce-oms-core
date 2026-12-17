@@ -1,6 +1,6 @@
 """전액 쿠폰 0원 결제 허용 및 품목별 부분 취소 감사 테이블(payment_refund_items) 추가.
 
-Revision ID: 0003_payments_zero_amount_and_refund_items
+Revision ID: 0003_payments_refund_items
 Revises: 0002_add_allocation_headers
 Create Date: 2026-12-17 12:30:00
 """
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0003_payments_zero_amount_and_refund_items"
+revision: str = "0003_payments_refund_items"
 down_revision: str | Sequence[str] | None = "0002_add_allocation_headers"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
