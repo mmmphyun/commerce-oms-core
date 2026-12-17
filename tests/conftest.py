@@ -11,6 +11,7 @@ TRUNCATE_SQL = """
 TRUNCATE TABLE
     settlement_ledger,
     settlement_files,
+    payment_refund_items,
     payment_transactions,
     idempotency_keys,
     inventory_allocations,

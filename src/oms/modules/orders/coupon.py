@@ -39,3 +39,48 @@ def allocate_coupon_pro_rata(item_gross_amounts: Sequence[int], total_coupon: in
         quotients[idx] += 1
 
     return quotients
+
+
+def compute_item_cancel_amounts(
+    *,
+    quantity: int,
+    unit_price: int,
+    allocated_coupon_amount: int,
+    net_amount: int,
+    cancelled_quantity: int,
+    refunded_amount: int,
+    refunded_coupon_amount: int,
+    cancel_qty: int,
+) -> tuple[int, int, int]:
+    """품목 부분 취소 시 (취소 총액, 취소 쿠폰, 실환불액)을 잔여 보정으로 산출한다.
+
+    Constraints:
+    - 마지막 잔여 수량 취소 시 남은 쿠폰과 실결제액을 그대로 정산해 끝수 오차를 0원으로 맞춘다.
+    - 모든 취소에서 cancel_coupon + cancel_cash == cancel_gross 불변식을 보장한다.
+    """
+    if cancel_qty <= 0:
+        raise UnprocessableError("Cancel quantity must be positive")
+    if cancelled_quantity + cancel_qty > quantity:
+        raise UnprocessableError("Cancel quantity exceeds remaining order item quantity")
+
+    cancel_gross = unit_price * cancel_qty
+    remaining_coupon = allocated_coupon_amount - refunded_coupon_amount
+    remaining_cash = net_amount - refunded_amount
+
+    if cancelled_quantity + cancel_qty == quantity:
+        cancel_coupon = remaining_coupon
+        cancel_cash = remaining_cash
+    else:
+        cancel_coupon = (allocated_coupon_amount * cancel_qty) // quantity
+        cancel_cash = cancel_gross - cancel_coupon
+
+    if (
+        cancel_coupon < 0
+        or cancel_cash < 0
+        or cancel_coupon > remaining_coupon
+        or cancel_cash > remaining_cash
+        or cancel_coupon + cancel_cash != cancel_gross
+    ):
+        raise UnprocessableError("Computed refund exceeds order item remaining amounts")
+
+    return cancel_gross, cancel_coupon, cancel_cash

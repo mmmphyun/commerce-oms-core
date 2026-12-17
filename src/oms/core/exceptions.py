@@ -68,6 +68,50 @@ class OptimisticLockConflictError(AppError):
         super().__init__(status_code=409, code="OPTIMISTIC_LOCK_CONFLICT", detail=detail)
 
 
+class IdempotencyKeyMissingError(AppError):
+    """필수 Idempotency-Key 헤더가 누락되었거나 형식이 유효하지 않을 때 발생."""
+
+    def __init__(
+        self,
+        detail: str = "Idempotency-Key header is required (1-128 chars)",
+    ) -> None:
+        super().__init__(status_code=400, code="IDEMPOTENCY_KEY_MISSING", detail=detail)
+
+
+class IdempotencyKeyReusedError(AppError):
+    """동일 Idempotency-Key로 상이한 요청 페이로드(request_hash 불일치)를 재전송할 때 발생."""
+
+    def __init__(
+        self,
+        detail: str = "Idempotency-Key cannot be reused with a different request payload",
+    ) -> None:
+        super().__init__(status_code=422, code="IDEMPOTENCY_KEY_REUSED", detail=detail)
+
+
+class IdempotencyInProgressError(AppError):
+    """동일 Idempotency-Key 선행 요청이 Lease TTL 내 처리 중일 때 발생."""
+
+    def __init__(
+        self,
+        detail: str = "Request with this Idempotency-Key is currently in progress",
+    ) -> None:
+        super().__init__(status_code=409, code="IDEMPOTENCY_IN_PROGRESS", detail=detail)
+
+
+class GatewayTimeoutError(AppError):
+    """외부 PG 응답 타임아웃으로 최종 승인 여부를 즉시 확정할 수 없을 때 발생."""
+
+    def __init__(self, detail: str = "Payment gateway request timed out") -> None:
+        super().__init__(status_code=504, code="PG_GATEWAY_TIMEOUT", detail=detail)
+
+
+class BadGatewayError(AppError):
+    """외부 PG가 명시적 오류(5xx/승인 거절)를 반환했을 때 발생."""
+
+    def __init__(self, detail: str = "Payment gateway returned an error") -> None:
+        super().__init__(status_code=502, code="PG_GATEWAY_ERROR", detail=detail)
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """FastAPI 앱에 공통 AppError 예외 핸들러를 등록한다."""
 
