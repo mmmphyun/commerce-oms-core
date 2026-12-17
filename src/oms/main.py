@@ -9,6 +9,8 @@ from oms.core.db import create_engine_from_settings, create_session_factory
 from oms.core.exceptions import register_exception_handlers
 from oms.modules.inventory.router import router as inventory_router
 from oms.modules.orders.router import router as orders_router
+from oms.modules.payments.pg_client import AsyncMockPgClient, PaymentGatewayClient
+from oms.modules.payments.router import router as payments_router
 
 
 class HealthResponse(BaseModel):
@@ -21,14 +23,19 @@ class HealthResponse(BaseModel):
     environment: str
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    pg_client: PaymentGatewayClient | None = None,
+) -> FastAPI:
     """FastAPI 애플리케이션 인스턴스를 생성한다."""
     resolved = settings or get_settings()
+    resolved_pg = pg_client or AsyncMockPgClient()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = create_engine_from_settings(resolved)
         app.state.settings = resolved
+        app.state.pg_client = resolved_pg
         app.state.engine = engine
         app.state.session_factory = create_session_factory(engine)
         try:
@@ -38,9 +45,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title=resolved.app_name, version="0.1.0", lifespan=lifespan)
     app.state.settings = resolved
+    app.state.pg_client = resolved_pg
     register_exception_handlers(app)
     app.include_router(orders_router)
     app.include_router(inventory_router)
+    app.include_router(payments_router)
 
     @app.get("/health", response_model=HealthResponse, tags=["system"])
     async def health() -> HealthResponse:
