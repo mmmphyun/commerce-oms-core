@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict
 from oms.core.config import Settings, get_settings
 from oms.core.db import create_engine_from_settings, create_session_factory
 from oms.core.exceptions import register_exception_handlers
+from oms.modules.inventory.router import router as inventory_router
 from oms.modules.orders.router import router as orders_router
 
 
@@ -39,6 +40,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = resolved
     register_exception_handlers(app)
     app.include_router(orders_router)
+    app.include_router(inventory_router)
 
     @app.get("/health", response_model=HealthResponse, tags=["system"])
     async def health() -> HealthResponse:
