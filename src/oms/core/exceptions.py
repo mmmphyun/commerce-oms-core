@@ -54,6 +54,20 @@ class UnprocessableError(AppError):
         super().__init__(status_code=422, code="UNPROCESSABLE_ENTITY", detail=detail)
 
 
+class InsufficientStockError(AppError):
+    """출고 가능 로트 총재고가 주문 요청 수량보다 부족할 때 발생."""
+
+    def __init__(self, detail: str = "Insufficient available stock") -> None:
+        super().__init__(status_code=422, code="INSUFFICIENT_STOCK", detail=detail)
+
+
+class OptimisticLockConflictError(AppError):
+    """낙관적 락 CAS 재시도 상한을 초과했을 때 발생."""
+
+    def __init__(self, detail: str = "Optimistic lock retry limit exceeded") -> None:
+        super().__init__(status_code=409, code="OPTIMISTIC_LOCK_CONFLICT", detail=detail)
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """FastAPI 앱에 공통 AppError 예외 핸들러를 등록한다."""
 
