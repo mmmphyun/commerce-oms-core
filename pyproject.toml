@@ -51,3 +51,15 @@ name = "Core must not depend on domain modules"
 type = "forbidden"
 source_modules = ["oms.core"]
 forbidden_modules = ["oms.modules"]
+
+[[tool.importlinter.contracts]]
+name = "Inventory module must not depend on orders module"
+type = "forbidden"
+source_modules = ["oms.modules.inventory"]
+forbidden_modules = ["oms.modules.orders"]
+
+[[tool.importlinter.contracts]]
+name = "Orders module must not depend on inventory module"
+type = "forbidden"
+source_modules = ["oms.modules.orders"]
+forbidden_modules = ["oms.modules.inventory"]

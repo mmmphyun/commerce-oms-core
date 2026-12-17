@@ -14,6 +14,7 @@ TRUNCATE TABLE
     payment_transactions,
     idempotency_keys,
     inventory_allocations,
+    inventory_allocation_headers,
     inventory_lots,
     order_items,
     orders,

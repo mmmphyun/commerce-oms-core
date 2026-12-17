@@ -195,3 +195,41 @@
 
 - **정수 `divmod` 최대 잔여법의 상한 불변식**: 끝수 차액을 마지막 품목에 몰아주는 방식(Tail Residual)은 소액 품목이 마지막에 위치할 때 `allocated_coupon_amount > item_gross`가 되어 DB `CHECK` 제약을 위반할 수 있습니다. 반면 정수 `divmod(total_coupon * gross, total_gross)` 기반 최대 잔여법은 `total_coupon <= total_gross` 전제에서 `remainder > 0`인 품목에만 +1원을 배분하므로 모든 품목에서 `0 <= allocated <= gross`를 수학적으로 보장합니다.
 - **감사 추적과 API 응답 스키마 분리(OWASP API3)**: 장애 추적·재파싱 근거로 `orders.raw_payload`(JSONB)에는 채널 원본 JSON 전체를 저장하되, 외부 API 응답 모델 `OrderResponse`에서는 해당 필드를 의도적으로 제외해 불필요한 내부·개인정보 필드의 과다 노출을 차단합니다.
+
+---
+
+## Part 4: FEFO 로트 동시성 엔진·DDL 심층 방어·락 계층·모듈 격리
+
+## 16. 1:N 분할 할당의 DDL 심층 방어와 유니크 인덱스 XID 대기
+
+- **1:N 자식 테이블의 유니크 제약 한계**: 주문 품목 1건(`order_item_id`)이 복수 로트(`LOT-A`, `LOT-B`)에서 분할 차감되므로 `inventory_allocations`에는 동일 `order_item_id` 행이 2건 이상 존재해야 합니다. 따라서 자식 테이블에 `UNIQUE (tenant_id, order_item_id)`를 직접 걸 수 없습니다. 기존 `(tenant_id, order_item_id, lot_id)` 유니크 제약만으로는 1차 요청이 로트 A를 소진한 뒤 2차 중복 요청이 로트 B에 삽입될 때 차단이 불가능해 이중 차감이 발생합니다.
+- **공유 메모리 락 vs 1:1 부모 헤더 트레이드오프**:
+  - **`pg_advisory_xact_lock`**: PostgreSQL 공유 메모리 락 테이블(`LockMethodLockHash`)에 64비트 정수 키만 기록하므로 Heap·B-Tree 쓰기 증폭과 WAL I/O가 0입니다. 그러나 애플리케이션 협약에 의존하므로 락 호출이 누락된 경로에서는 이중 할당을 막지 못합니다.
+  - **`inventory_allocation_headers` (1:1 부모 헤더 DDL 강제)**: 할당 1건당 부모 행 1건과 WAL 쓰기 증폭이 추가되는 대신, `UNIQUE (tenant_id, order_item_id)` B-Tree 인덱스가 스토리지 계층에서 이중 할당을 물리적으로 차단합니다. 또한 품목당 단일 헤더 행이 존재하므로 동시 부분 취소 시 `SELECT ... FOR UPDATE` 직렬화 지점으로도 활용됩니다.
+- **유니크 B-Tree 인덱스의 MVCC 트랜잭션 대기 원리**: Tx A(`XID=100`)가 미커밋 상태로 키 `K`를 `INSERT`한 직후 Tx B(`XID=101`)가 동일 키로 진입하면, PostgreSQL B-Tree 검색이 `xmin=100` 튜플을 감지합니다. 커밋 전에는 중복 여부를 판정할 수 없으므로 Tx B는 `XactLockTableWait`를 통해 Tx A의 `XID` 락 해제를 대기합니다(`INSERT ... ON CONFLICT DO NOTHING`은 Speculative Insertion 토큰으로 데드락을 회피). Tx A 종료 후 `pg_xact` 상태에 따라 커밋이면 `None` 반환(`409 Conflict`), 롤백이면 정상 삽입합니다.
+
+---
+
+## 17. 2계층 전역 락 순서(Lock Hierarchy)와 역순 복원 분리
+
+- **교차 SKU·차감-복원 데드락 원인**: 트랜잭션 1이 `[SKU-A, SKU-B]`, 트랜잭션 2가 `[SKU-B, SKU-A]` 순서로 로트 락을 요청하거나 차감(`ASC`)과 복원(`DESC`)이 반대 순서로 행 락을 잡으면 OS 수준 순환 대기가 형성되어 PostgreSQL 데드락(`40P01`)이 발생합니다.
+- **2계층 전역 락 순서 고정**: 모든 할당·복원 경로는 반드시 아래 단일 방향으로만 락을 획득합니다.
+  1. **Level 1 (`inventory_allocation_headers`)**: 할당 시 `order_item_id ASC` 순으로 헤더 예약, 복원 시 해당 헤더 1행 `FOR UPDATE`.
+  2. **Level 2 (`inventory_lots`)**: `sku ASC`로 품목을 정렬한 뒤, 각 SKU 내 로트를 `(expires_at ASC, id ASC)` 순으로 락 획득 및 `UPDATE` 실행.
+- **비즈니스 배분 순서와 DB 락 순서의 분리**: 부분 취소 시 비즈니스 손실 최소화를 위해 기한이 긴 로트(`expires_at DESC, lot_id DESC`)부터 수량을 복원하도록 배분 계획을 산출하되, 실제 PostgreSQL `SELECT ... FOR UPDATE`와 낙관적 CAS `UPDATE` 실행 순서는 `(expires_at ASC, id ASC)`로 고정합니다.
+- **취소 시점 만료 로트 처리**: 할당 후 출고 대기 중 만료된 로트가 취소되면 `available_qty`를 그대로 복원해 재고 보존 등식(`SUM(allocated - released) == SUM(initial - available)`)을 유지하며, 출고 할당 쿼리의 `expires_at > as_of_date` 조건이 만료 로트 오출고를 차단합니다.
+
+---
+
+## 18. `SAVEPOINT` 격리, `populate_existing=True`와 Full Jitter CAS
+
+- **`SAVEPOINT` 서브트랜잭션 격리**: 낙관적 락(`OptimisticStrategy`)으로 다중 로트 분할 차감 중 1번째 로트 CAS가 성공한 뒤 2번째 로트에서 `rowcount = 0` 충돌이 발생하면, `session.begin_nested()`(`ROLLBACK TO SAVEPOINT`)가 바깥 단일 트랜잭션(Unit of Work)과 할당 헤더 예약은 유지한 채 서브트랜잭션 내 선행 로트 차감과 행 락만 롤백합니다. 단, 백오프 `asyncio.sleep()` 동안 바깥 트랜잭션이 `idle in transaction`으로 커넥션을 점유하므로 커넥션 풀 임계점은 부하 벤치마크에서 실측 검증합니다.
+- **Identity Map stale `version` 차단**: `AsyncSession`은 같은 트랜잭션 내 재조회 시 메모리의 Identity Map 캐시를 우선 반환할 수 있습니다. CAS 재시도마다 `execution_options(populate_existing=True)`를 명시해 DB 최신 스냅샷의 `available_qty`와 `version`으로 ORM 인스턴스를 덮어씁니다.
+- **Full Jitter 지수 백오프**: 고정 백오프(No Jitter)는 충돌 트랜잭션들이 동일 시점에 동시 재진입하는 Thundering Herd를 유발하고, Equal Jitter는 후반 구간에 재시도가 편중됩니다. `[0, min(max_delay, base_delay * 2^attempt)]` 구간 균등 분포인 Full Jitter를 적용해 재시도 시각을 분산하고 총 DB 충돌 횟수와 p99 지연을 낮춥니다.
+
+---
+
+## 19. 교차 모듈 ORM 메타데이터 격리와 `flush()` Unit of Work 경계
+
+- **교차 모듈 ORM 무의존과 DDL 복합 FK 활용**: `inventory` 모듈이 `orders.models`를 import하지 않도록 `InventoryAllocationHeader` ORM 정의에는 `order_items` 대상 `ForeignKeyConstraint`를 생략해 `NoReferencedTableError`와 모듈 결합을 차단합니다. 대신 Alembic `0002` DDL의 `fk_alloc_headers_order_item (tenant_id, order_item_id)`가 DB 스토리지 계층에서 타 테넌트·미존재 `order_item_id`를 강제 차단하며, 서비스 계층이 PostgreSQL `SQLSTATE 23503`을 `404 NotFoundError`로 변환합니다.
+- **`flush()` 전용 서비스와 양방향 AST 경계**: `InventoryService`의 모든 쓰기 메서드는 `session.flush()`까지만 실행하고 `commit()`을 호출하지 않아, 향후 결제 오케스트레이터(`payments/service.py`)가 단일 `AsyncSession`으로 `[재고·결제·원장]` ACID 원자성을 보장할 수 있게 합니다. `import-linter`가 `oms.modules.orders`와 `oms.modules.inventory` 간 상호 import를 정적 AST 수준에서 영구 차단합니다.
