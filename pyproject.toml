@@ -53,13 +53,42 @@ source_modules = ["oms.core"]
 forbidden_modules = ["oms.modules"]
 
 [[tool.importlinter.contracts]]
-name = "Inventory module must not depend on orders module"
+name = "Inventory module must not depend on sibling modules"
 type = "forbidden"
 source_modules = ["oms.modules.inventory"]
-forbidden_modules = ["oms.modules.orders"]
+forbidden_modules = [
+    "oms.modules.orders",
+    "oms.modules.payments",
+    "oms.modules.settlements",
+]
 
 [[tool.importlinter.contracts]]
-name = "Orders module must not depend on inventory module"
+name = "Orders module must not depend on sibling modules"
 type = "forbidden"
 source_modules = ["oms.modules.orders"]
-forbidden_modules = ["oms.modules.inventory"]
+forbidden_modules = [
+    "oms.modules.inventory",
+    "oms.modules.payments",
+    "oms.modules.settlements",
+]
+
+[[tool.importlinter.contracts]]
+name = "Settlements module must not depend on sibling modules"
+type = "forbidden"
+source_modules = ["oms.modules.settlements"]
+forbidden_modules = [
+    "oms.modules.orders",
+    "oms.modules.inventory",
+    "oms.modules.payments",
+]
+
+[[tool.importlinter.contracts]]
+name = "Payments orchestrator must not import sibling ORM models"
+type = "forbidden"
+source_modules = ["oms.modules.payments"]
+forbidden_modules = [
+    "oms.modules.orders.models",
+    "oms.modules.inventory.models",
+    "oms.modules.settlements.models",
+]
+allow_indirect_imports = true
