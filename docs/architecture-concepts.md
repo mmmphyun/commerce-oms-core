@@ -233,3 +233,41 @@
 
 - **교차 모듈 ORM 무의존과 DDL 복합 FK 활용**: `inventory` 모듈이 `orders.models`를 import하지 않도록 `InventoryAllocationHeader` ORM 정의에는 `order_items` 대상 `ForeignKeyConstraint`를 생략해 `NoReferencedTableError`와 모듈 결합을 차단합니다. 대신 Alembic `0002` DDL의 `fk_alloc_headers_order_item (tenant_id, order_item_id)`가 DB 스토리지 계층에서 타 테넌트·미존재 `order_item_id`를 강제 차단하며, 서비스 계층이 PostgreSQL `SQLSTATE 23503`을 `404 NotFoundError`로 변환합니다.
 - **`flush()` 전용 서비스와 양방향 AST 경계**: `InventoryService`의 모든 쓰기 메서드는 `session.flush()`까지만 실행하고 `commit()`을 호출하지 않아, 향후 결제 오케스트레이터(`payments/service.py`)가 단일 `AsyncSession`으로 `[재고·결제·원장]` ACID 원자성을 보장할 수 있게 합니다. `import-linter`가 `oms.modules.orders`와 `oms.modules.inventory` 간 상호 import를 정적 AST 수준에서 영구 차단합니다.
+
+---
+
+## Part 5: 2-Phase 세션 분리·펜싱 토큰·0원 결제 정합성·오케스트레이터 DAG
+
+## 20. `session_factory` 2-Phase 세션 분리와 다른 키 동시 결제 차단
+
+- **`Depends(get_db)`의 커넥션 풀 고갈 위험**: FastAPI `DbSession` 의존성은 HTTP 핸들러 함수가 반환될 때까지 `AsyncSession`과 하위 `asyncpg` 소켓을 점유합니다. 이 안에서 수 초간 대기하는 외부 PG HTTP 호출을 실행하면 커넥션 풀(최대 50개)이 즉시 고갈되어 무관한 주문·조회 API까지 연쇄 정지합니다.
+- **2-Phase 세션 분리 메커니즘**: `PaymentService`는 `DbSession` 대신 `async_sessionmaker`(`session_factory`)를 직접 받아 Phase 1과 Phase 2를 별도 `async with session_factory()` 블록으로 분리합니다. Phase 1(`PROCESSING` Lease 획득, `CREATED` 주문 재고 선할당, `PENDING` 결제 행 생성)이 `commit()` 후 블록을 빠져나가면 커넥션이 풀에 즉시 반환되므로, 외부 PG 비동기 호출 중 DB 커넥션 점유 수는 **0개**입니다.
+- **서로 다른 키 동시 진입 방어**: `idempotency_keys`의 `UNIQUE (tenant_id, endpoint, idempotency_key)`는 동일 키 재전송만 막을 뿐, 동일 주문에 `pay-1`과 `pay-2`가 동시에 들어오는 경합은 통과시킵니다. Phase 1에서 `orders` 행을 `SELECT ... FOR UPDATE`로 잠근 뒤 기존 `payment_transactions(tx_type='CHARGE', status IN ('PENDING', 'SUCCEEDED'))` 존재 여부를 검사해 후행 요청을 `409 Conflict`로 차단합니다.
+
+---
+
+## 21. Lease TTL 만료 CAS 회수와 `attempt_count` 펜싱 토큰
+
+- **타임아웃 시 `PROCESSING` 유지 원칙**: 외부 PG 호출에서 `TimeoutError`(`504 PG_GATEWAY_TIMEOUT`)가 발생하면 PG 내부 승인이 이미 완료된 뒤 응답 패킷만 유실되었을 가능성(좀비 결제)을 배제할 수 없습니다. 이때 `FAILED`로 확정해 새 키 재결제를 허용하면 이중 과금이 발생하므로 `PROCESSING`과 기존 `locked_until` Lease를 유지합니다.
+- **Lease 만료 CAS 회수**: Lease TTL이 경과한 뒤 동일 `Idempotency-Key` 재시도가 진입하면 `WHERE id = :id AND status = 'PROCESSING' AND locked_until <= NOW() AND attempt_count = :prev` CAS 갱신으로 `attempt_count + 1`과 새 `locked_until`을 단일 워커만 회수합니다.
+- **펜싱 토큰(Fencing Token) 검증**: Lease가 만료되어 워커 2가 `attempt_count = 2`를 회수한 뒤, 지연에서 깨어난 워커 1(`attempt_count = 1`)이 Phase 2 커밋을 시도할 수 있습니다. Phase 2 완료 시 `WHERE id = :id AND status = 'PROCESSING' AND attempt_count = :my_attempt` 조건을 강제하므로, 구 워커는 `rowcount = 0`으로 `ConflictError`를 만나 트랜잭션 전체를 롤백합니다.
+- **오류 코드 분리**: 동일 키로 상이한 페이로드를 보낸 `request_hash` 불일치는 `422 Unprocessable Entity` (`IDEMPOTENCY_KEY_REUSED`), 진행 중 경합은 `409 Conflict` (`IDEMPOTENCY_IN_PROGRESS`)로 분리해 클라이언트의 재시도 가능 여부를 HTTP 상태 코드로 명확히 구분합니다.
+
+---
+
+## 22. 전액 쿠폰 0원 결제 3중 방어, `payment_refund_items` 감사 및 KST 정산월
+
+- **전액 쿠폰(0원 실결제) 3중 정합성 방어**: `orders.net_amount >= 0`과 모순되는 `payment_transactions.amount > 0` 제약을 `amount >= 0`으로 완화하되, 계산 버그에 의한 0원 결제를 막기 위해 3중 방어를 적용합니다.
+  1. `orders.gross_amount <= 0`인 무상·오류 주문은 결제 서비스에서 `422`로 차단합니다.
+  2. `orders` 테이블의 DB 제약(`gross_amount - coupon_discount_amount = net_amount`)에 의해 `gross > 0`이면서 `net = 0`인 상태는 100% 쿠폰 할인일 때만 성립합니다.
+  3. 실결제·실환불액이 `0`이면 외부 PG 호출을 생략하고, `settlement_ledger` (`CHECK amount > 0`)에서는 0원 계정(`PG_RECEIVABLE` 또는 `REFUND_PAYABLE`)을 생략해 `COUPON_EXPENSE` / `SALES_REVENUE` 2행 균형 분개만 기록합니다.
+- **`payment_refund_items` 영구 감사 분리**: `idempotency_keys`는 단기 TTL로 정리되는 운영 테이블이고 `order_items`는 누적 환불액만 보관하므로, 나중에 SKU별 환불 내역을 사후 백필할 수 없습니다. 별도 `payment_refund_items` 테이블에 트랜잭션별 품목 취소 수량과 끝수 보정(`Residual Adjustment`) 금액을 영구 기록합니다.
+- **UTC 저장과 KST 정산월 분리**: DB 시각 컬럼은 모두 `TIMESTAMPTZ`(UTC)로 저장하되, `settlement_month`(`YYYY-MM`) 문자열 산출만 `ZoneInfo("Asia/Seoul")` KST 기준으로 변환해 월말 00:00-09:00 구간의 한국 채널 정산서 대사 오차를 제거합니다.
+
+---
+
+## 23. 4모듈 오케스트레이터 DAG, `import-linter` 전이 검사 및 별도 `FOR UPDATE`
+
+- **오케스트레이터 DAG(방향성 비순환 그래프)**: 도메인 의존 방향을 `payments` -> (`orders`, `inventory`, `settlements`) -> `core` 단방향 비순환 그래프로 고정해 하위 3모듈 간 상호 의존과 순환 결합을 차단합니다.
+- **`import-linter` 전이적 차단과 `allow_indirect_imports`**: `import-linter`의 `forbidden` 계약은 기본적으로 간접 경로(`payments -> orders.service -> orders.models`)까지 전이적으로 차단합니다. 따라서 하위 3모듈 간에는 전이적 금지를 유지하고, 오케스트레이터 `payments`의 타 모듈 `models.py` 금지 계약에만 `allow_indirect_imports = true`를 설정해 `service.py` 인터페이스 경유는 허용하면서 ORM 직접 import만 정적 차단합니다.
+- **PostgreSQL `outer-join` 락 오류 회피 및 리비전 ID 한도**: PostgreSQL은 `LEFT OUTER JOIN` 결과에 `FOR UPDATE`를 허용하지 않으므로 `Order` 헤더와 `OrderItem` 목록을 별도 `FOR UPDATE` 쿼리(`ORDER BY id ASC`)로 순차 잠금 처리합니다. 또한 Alembic 기본 메타 테이블 `alembic_version.version_num`은 `VARCHAR(32)`이므로 마이그레이션 리비전 식별자는 32자 이하로 유지합니다.
