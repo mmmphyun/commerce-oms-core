@@ -28,6 +28,12 @@ class Settings(BaseSettings):
     minio_secret_key: str = "minioadmin"
     minio_bucket: str = "oms-settlements"
     minio_region: str = "us-east-1"
+    # Presigned 업로드 상한(기본 50MiB), URL 유효시간 및 MinIO 소켓 타임아웃 경계
+    settlement_upload_max_bytes: int = 50 * 1024 * 1024
+    presigned_upload_ttl_seconds: int = 300
+    presigned_download_ttl_seconds: int = 300
+    minio_connect_timeout_seconds: int = 5
+    minio_read_timeout_seconds: int = 10
 
     # Lease 만료 전까지 중복 요청을 PROCESSING으로 차단하는 기본 시간(초)
     idempotency_lease_seconds: int = 30
