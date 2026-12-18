@@ -271,3 +271,40 @@
 - **오케스트레이터 DAG(방향성 비순환 그래프)**: 도메인 의존 방향을 `payments` -> (`orders`, `inventory`, `settlements`) -> `core` 단방향 비순환 그래프로 고정해 하위 3모듈 간 상호 의존과 순환 결합을 차단합니다.
 - **`import-linter` 전이적 차단과 `allow_indirect_imports`**: `import-linter`의 `forbidden` 계약은 기본적으로 간접 경로(`payments -> orders.service -> orders.models`)까지 전이적으로 차단합니다. 따라서 하위 3모듈 간에는 전이적 금지를 유지하고, 오케스트레이터 `payments`의 타 모듈 `models.py` 금지 계약에만 `allow_indirect_imports = true`를 설정해 `service.py` 인터페이스 경유는 허용하면서 ORM 직접 import만 정적 차단합니다.
 - **PostgreSQL `outer-join` 락 오류 회피 및 리비전 ID 한도**: PostgreSQL은 `LEFT OUTER JOIN` 결과에 `FOR UPDATE`를 허용하지 않으므로 `Order` 헤더와 `OrderItem` 목록을 별도 `FOR UPDATE` 쿼리(`ORDER BY id ASC`)로 순차 잠금 처리합니다. 또한 Alembic 기본 메타 테이블 `alembic_version.version_num`은 `VARCHAR(32)`이므로 마이그레이션 리비전 식별자는 32자 이하로 유지합니다.
+
+---
+
+## Part 6: FEFO 동시성 실측 해석, 커넥션 풀·`SAVEPOINT` 역설 및 로컬 벤치마크 한계
+
+## 24. Hot-Lot vs 분산 부하 실측 해석과 비관적 락 기본 채택 근거
+
+- **단일 Hot-Lot 충분 재고(100/100) 실측**: 동시 100건 요청이 동일 최임박 로트 1행에 집중될 때 `PessimisticStrategy`는 `100/100` 성공(`409 = 0건`, `p99 = 886.04ms`, `TPS = 107.1`)을 기록했습니다. 반면 `OptimisticStrategy`는 재고가 충분한데도 `53/100`만 성공(`409` 허위 실패 `47건`, 총 재시도 `572회`, `p99 = 2822.50ms`, `TPS = 34.3`)했습니다.
+- **선착순 품절(50/100) 실측**: 재고 50개에 동시 100건이 몰릴 때 `PESSIMISTIC`은 정확히 `50/100` 완판·`422` `50건`·`409` `0건`(`TPS = 126.1`)으로 수렴했으나, `OPTIMISTIC`은 `50건` 소진 과정에서 `36건`이 품절 안내(`422`) 대신 락 재시도 초과(`409`)로 이탈했습니다(`Retries = 498`, `TPS = 51.6`).
+- **다중 SKU·다중 로트 분산(10 SKU x 3 로트) 실측**: 경합이 10개 SKU로 분산되자 `OPTIMISTIC`도 `100/100` 성공에 도달했으나, 각 SKU 최임박 로트 경합 때문에 재시도 `265회`(`p99 = 1261.10ms`, `TPS = 75.9`)가 발생해 `PESSIMISTIC`(`p99 = 694.81ms`, `TPS = 132.6`)보다 느렸습니다.
+- **부분 인덱스(`idx_inventory_lots_fefo`) 실효성 실측**: 소진 로트(`available_qty = 0`) 5,000행과 가용 로트 20행 적재 후 `EXPLAIN (ANALYZE, BUFFERS)`를 대조한 결과, 부분 인덱스는 `LockRows -> Index Scan`(`22 blocks`, `0.064ms`)으로 강제 `Seq Scan`(`LockRows -> Sort -> Seq Scan`, `87 blocks`, `0.304ms`) 대비 버퍼 약 4배·실행 시간 약 4.75배를 절감하고 `Sort` 노드를 제거했습니다.
+
+---
+
+## 25. 커넥션 풀 역전 현상(20 > 50 > 80)과 `SAVEPOINT` 자연 스로틀링 역설
+
+- **커넥션 풀 상한별 동시 100건 `PESSIMISTIC` 실측**:
+  - `Pool(10+10=20)`: `p50 = 358.07ms`, `p99 = 514.67ms`, `TPS = 185.2`
+  - `Pool(20+30=50)`: `p50 = 655.08ms`, `p99 = 877.76ms`, `TPS = 109.6`
+  - `Pool(40+40=80)`: `p50 = 949.50ms`, `p99 = 1237.19ms`, `TPS = 79.2`
+- **역전 원인**: PostgreSQL은 커넥션 1개당 백엔드 OS 프로세스 1개를 할당하므로, 소수 vCPU 환경에서 50-80개 프로세스가 동일 행에 동시 진입하면 OS 컨텍스트 스위칭과 내부 `LWLock`·튜플 락 큐 경합이 급증합니다. 반면 소형 풀(`20`)은 초과 요청을 앱 메모리 큐에서 대기시켜 DB 코어가 실제 튜플 갱신에만 집중하게 만듭니다.
+- **`SAVEPOINT` vs 외부 롤백 재시도 실측**:
+  - **무충돌 순차 50건**: `SAVEPOINT`는 요청당 `5.182ms`로 미사용(`4.156ms`) 대비 순수 오버헤드 약 `1.026ms/req`가 추가됩니다.
+  - **고경합 동시 100건**: `Pool = 20` 기준 `SAVEPOINT-Retry`가 `92/100`(`409 = 8`, `Retries = 326`, `TPS = 76.0`)으로 `OuterRollback-Retry`(`67/100`, `409 = 33`, `Retries = 587`, `TPS = 48.6`)보다 성공률과 TPS 모두 우세했습니다(`Pool = 50`에서도 `60/100` vs `46/100`).
+- **역설 원인 및 운영 경계**: 외부 롤백은 충돌마다 `inventory_allocation_headers` `INSERT`, 트랜잭션 시작·종료, 풀 체크아웃을 전부 재실행하는 비용이 컸으며, `SAVEPOINT`가 백오프 중 커넥션을 쥐고 있는 현상이 단독 부하에서는 동시 진입 워커 수를 제한하는 **자연 스로틀링(Backpressure)**으로 작용했습니다. 단, 조회·결제 API가 같은 풀을 공유하는 혼합 트래픽에서는 타 API를 굶기는 Head-of-Line Blocking으로 전환되므로, 운영 환경에서는 `pg_stat_activity`의 `idle in transaction` 점유와 풀 대기 지표를 관측해 최종 결정해야 합니다.
+
+---
+
+## 26. 로컬·CI 벤치마크의 타당성 한계와 미실측 운영 가설 분리
+
+이번 CI 실측 데이터는 **단일 VM 위 루프백 PostgreSQL 16**에서 관측한 사실이며, 실운영 분산 환경에서는 아래 5가지 미실측 가설이 결과에 영향을 줍니다.
+
+1. **네트워크 RTT (루프백 약 0.1ms vs VPC 1-3ms)**: Python `asyncio.sleep()`은 프로토콜 왕복(`BEGIN -> SELECT -> SAVEPOINT -> UPDATE -> COMMIT`) 중 PostgreSQL 백엔드가 행 락을 쥔 채 `ClientRead`로 대기하는 시간 연장을 재현하지 못합니다. 정밀 재현에는 OS 커널 `tc netem` 또는 TCP 프록시(Toxiproxy)가 필요합니다. 다만 RTT가 추가될수록 왕복 횟수가 많은 낙관적 락과 `SAVEPOINT`가 더 불리해지므로 비관적 락 기본 채택 결론은 유지됩니다.
+2. **Warm Cache vs Cold Disk I/O**: CI `EXPLAIN`의 `Read Blocks`는 `0`(메모리 캐시 100% 적중)이었습니다. 수백만 건의 과거 소진 로트가 디스크에 내려간 실운영에서는 `Seq Scan`의 디스크 I/O가 폭증해 부분 인덱스의 성능 격차가 더 확대될 가설이 성립합니다.
+3. **혼합 트래픽 커넥션 풀 공유**: 이번 측정은 재고 할당 단독 부하였습니다. 주문·조회·결제가 단일 풀을 공유하면 풀 크기와 PgBouncer(Transaction Pooling) 적용 여부에 따라 최적 상한과 Head-of-Line Blocking 양상이 달라집니다.
+4. **단일 VM CPU 경합 vs 물리 분리 멀티 Pod**: CI는 Python 앱과 PostgreSQL이 동일 VM 자원을 공유했습니다. 앱 Pod 다수와 고코어 RDS가 물리 분리된 환경에서는 절대 TPS와 최적 풀 상한이 DB vCPU 수에 비례해 달라집니다.
+5. **MVCC Dead Tuple과 Autovacuum**: 테스트는 `TRUNCATE` 직후 클린 테이블에서 수행되었습니다. 장시간 동일 Hot-Row를 갱신하는 운영 부하에서는 Dead Tuple 누적과 `autovacuum` 비용을 스테이징 장기 부하로 별도 검증해야 합니다.
