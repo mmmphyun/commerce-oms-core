@@ -206,7 +206,7 @@ async def _seed_order_items(
                 raw_payload, ordered_at
             ) VALUES (
                 :id, :tid, 'OWN_MALL', :ext_id, 'CREATED',
-                :gross, 0, :gross, CAST('{"bench":true}' AS jsonb), :ordered_at
+                :gross, 0, :gross, CAST(:raw_payload AS jsonb), :ordered_at
             )
             """
         ),
@@ -215,6 +215,7 @@ async def _seed_order_items(
             "tid": tenant_id,
             "ext_id": f"BENCH-{uuid4().hex[:10]}",
             "gross": total_gross,
+            "raw_payload": '{"bench":true}',
             "ordered_at": datetime.now(UTC),
         },
     )
