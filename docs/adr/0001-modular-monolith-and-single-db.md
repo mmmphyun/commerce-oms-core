@@ -14,6 +14,7 @@ flowchart LR
     payments --> orders
     payments --> inventory
     payments --> settlements
+    payments --> core
     orders --> core
     inventory --> core
     settlements --> core
@@ -35,7 +36,7 @@ flowchart LR
 | PostgreSQL RLS | 커넥션 풀 공유 시 `SET LOCAL` 누락 위험과 실행 계획·디버깅 복잡도가 복합 FK 대비 높음 |
 
 ## 실측 근거 및 트레이드오프
-- **이점**: 하위 도메인 서비스(`orders`, `inventory`, `settlements`)가 `session.flush()`까지만 수행하므로 오케스트레이터(`payments`)가 단일 로컬 트랜잭션으로 재고·결제·원장 원자성을 확보한다.
+- **이점**: 오케스트레이터 호출 대상 하위 메서드(`OrderService` 상태 전이, `InventoryService`, `LedgerService`)가 `session.flush()`까지만 수행하므로, `payments`가 Phase 1(Lease·재고 선할당·`PENDING`)과 Phase 2(결제 확정/취소·원로트 복원·복식 원장·멱등 완료) 각각의 로컬 트랜잭션 원자성을 단일 DB로 확보한다(독립 엔드포인트인 `OrderService.ingest_order`, `SettlementFileService`, `MonthlyLedgerExporter`는 자체 `commit()` 수행).
 - **검증**: `uv run lint-imports` CI 계약 `5 kept, 0 broken` 유지, `test_cross_tenant_composite_fk_is_blocked`로 교차 테넌트 FK 차단 확인.
 - **트레이드오프**: 모든 읽기·쓰기 부하가 단일 Primary 노드에 집중되며, 대용량 정산 배치 쿼리는 OLTP 트래픽과 DB CPU·Shared Buffers를 공유한다.
 
