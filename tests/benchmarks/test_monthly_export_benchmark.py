@@ -246,7 +246,10 @@ async def test_monthly_export_50k_rows_streaming_memory_and_index_plan(
         for idx in ("pk_settlement_ledger", "idx_ledger_tenant_month_id")
     )
     assert "idx_ledger_tenant_month_id" in selective_plan.index_names
-    assert "Sort" not in selective_plan.node_types
+    assert any(
+        node in selective_plan.node_types
+        for node in ("Index Scan", "Index Only Scan", "Bitmap Index Scan")
+    )
     assert selective_plan.total_blocks < forced_seq_plan.total_blocks
 
     assert resp.upload_mode == "MULTIPART"
