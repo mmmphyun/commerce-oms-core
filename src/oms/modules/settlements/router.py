@@ -8,12 +8,15 @@ from oms.core.config import Settings, get_settings
 from oms.core.db import DbSession
 from oms.core.storage import ObjectStorageClient
 from oms.core.tenant import TenantId
+from oms.modules.settlements.exporter import MonthlyLedgerExporter
 from oms.modules.settlements.file_service import SettlementFileService
 from oms.modules.settlements.schemas import (
     SETTLEMENT_MONTH_PATTERN,
     CompleteUploadRequest,
     CreateUploadUrlRequest,
     DownloadUrlResponse,
+    ExportMonthlyRequest,
+    ExportMonthlyResponse,
     FileDirectionType,
     SettlementFileResponse,
     UploadUrlResponse,
@@ -110,4 +113,25 @@ async def list_files(
         tenant_id,
         settlement_month=settlement_month,
         direction=direction,
+    )
+
+
+@router.post(
+    "/exports/monthly",
+    response_model=ExportMonthlyResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def export_monthly_ledger(
+    payload: ExportMonthlyRequest,
+    request: Request,
+    tenant_id: TenantId,
+) -> ExportMonthlyResponse:
+    """월별 정산 원장을 O(chunk) 스트리밍으로 MinIO에 불변 CSV 스냅샷으로 저장한다."""
+    session_factory, storage_client, settings = _resolve_runtime_deps(request)
+    return await MonthlyLedgerExporter.export_monthly_csv(
+        session_factory,
+        tenant_id=tenant_id,
+        settlement_month=payload.settlement_month,
+        storage=storage_client,
+        settings=settings,
     )
