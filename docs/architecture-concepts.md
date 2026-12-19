@@ -308,3 +308,53 @@
 3. **혼합 트래픽 커넥션 풀 공유**: 이번 측정은 재고 할당 단독 부하였습니다. 주문·조회·결제가 단일 풀을 공유하면 풀 크기와 PgBouncer(Transaction Pooling) 적용 여부에 따라 최적 상한과 Head-of-Line Blocking 양상이 달라집니다.
 4. **단일 VM CPU 경합 vs 물리 분리 멀티 Pod**: CI는 Python 앱과 PostgreSQL이 동일 VM 자원을 공유했습니다. 앱 Pod 다수와 고코어 RDS가 물리 분리된 환경에서는 절대 TPS와 최적 풀 상한이 DB vCPU 수에 비례해 달라집니다.
 5. **MVCC Dead Tuple과 Autovacuum**: 테스트는 `TRUNCATE` 직후 클린 테이블에서 수행되었습니다. 장시간 동일 Hot-Row를 갱신하는 운영 부하에서는 Dead Tuple 누적과 `autovacuum` 비용을 스테이징 장기 부하로 별도 검증해야 합니다.
+
+---
+
+## Part 7: MinIO 이중 엔드포인트 SigV4·Presigned 엣지 보안·스레드풀 비블로킹 격리
+
+## 27. Control/Data Plane 분리, SigV4 이중 엔드포인트 및 `boto3` Path-Style·체크섬 제약
+
+- **Control Plane과 Data Plane 분리**:
+  - **Control Plane (`클라이언트 -> FastAPI -> PostgreSQL`)**: 파일 크기·타입 검증, `settlement_files(status='PENDING')` 메타데이터 기록, Presigned URL 발급, `complete` 시 `HTTP HEAD`(본문 0바이트) 검증만 수행합니다.
+  - **Data Plane (`클라이언트 <-> MinIO/S3`)**: 대용량 CSV 바이트 전송(최대 50MiB)은 클라이언트가 서명된 URL로 MinIO에 직접 `PUT`/`GET`하므로 FastAPI 메모리 통과량은 **0바이트**입니다. 로컬·CI는 AWS S3 API·SigV4 규격과 호환되는 `pgsty/minio` 컨테이너를 사용하며, 운영 환경에서는 엔드포인트와 자격증명 교체만으로 AWS S3로 이식됩니다.
+- **이중 엔드포인트 분리(`MINIO_INTERNAL_ENDPOINT` vs `MINIO_PUBLIC_ENDPOINT`)**:
+  - Docker·Kubernetes 사설 네트워크에서 서버는 내부 DNS(`http://minio:9000`)로 MinIO에 연결하지만, 외부 클라이언트는 공용 주소(`http://localhost:9000` 등)로 접속해야 합니다.
+  - AWS SigV4 서명은 Canonical Request에 HTTP `Host` 헤더 값을 포함해 해시를 계산합니다. 내부 주소로 서명한 URL의 호스트 문자열만 치환하면 클라이언트가 보내는 `Host` 헤더와 서명 원문이 불일치해 MinIO가 `403 SignatureDoesNotMatch`를 반환합니다.
+  - 따라서 `MinioObjectStorage`는 내부 통신(`head_bucket`, `create_bucket`, `head_object`)용 `_internal_client`와 로컬 CPU SigV4 서명 전용 `_public_client`를 분리해 생성합니다.
+- **Path-Style과 `boto3` 자동 체크섬 제약**:
+  - Virtual-Hosted 스타일(`bucket.localhost:9000`)은 로컬·컨테이너 DNS에서 해석 실패하므로 `addressing_style="path"`를 고정합니다.
+  - `boto3 1.36+`(현재 `1.45.0`)는 기본 설정에서 Presigned PUT에 자동 CRC32 체크섬 파라미터를 주입해 일반 HTTP 클라이언트의 단순 PUT과 충돌할 수 있습니다. `request_checksum_calculation="when_required"`와 `response_checksum_validation="when_required"`를 명시해 불필요한 체크섬 강제를 차단합니다.
+
+---
+
+## 28. 불투명 Object Key, SigV4 대칭키 엣지 방어 및 `complete` 상태 머신 경계
+
+- **불투명 Object Key(파일 경로 식별자)**:
+  - S3/MinIO의 Object Key는 암호화 키가 아니라 버킷 내부 **파일 경로 식별자**입니다.
+  - 클라이언트 원본 파일명(`../../타테넌트.csv` 등)을 경로에 사용하지 않고, 서버가 검증한 `tenant_id`와 서버 생성 `UUID(file_id)`만으로 `tenants/{tenant_id}/settlements/{month}/uploads/{file_id}.csv`를 생성해 Path Traversal과 키 충돌을 원천 차단합니다.
+- **SigV4 대칭키 HMAC 검증 및 엣지 보안**:
+  - AWS SigV4 Presigned URL은 FastAPI와 MinIO가 동일한 비밀키(`MINIO_SECRET_KEY`)를 공유하는 **대칭키 `HMAC-SHA256`** 기반 MAC 검증입니다(공개키 기반 검증이 필요한 CloudFront Signed URL과 달리 빠른 대칭키 HMAC을 사용).
+  - Presigned PUT은 `Content-Length`(1B-50MiB)와 `Content-Type`(`text/csv`)을 `X-Amz-SignedHeaders`에 포함해, 본문 저장 전 MinIO 엣지에서 용량 DoS와 타입 변조를 `403`으로 사전 차단합니다.
+  - Presigned GET은 `ResponseContentDisposition=attachment`를 서명해 브라우저가 위장 HTML/스크립트를 인라인 실행하는 Stored XSS 위험을 차단합니다.
+- **`complete` 상태 머신(`PENDING -> READY / FAILED`)**:
+  - 미업로드(`404`): 호출 순서 오류 등 일시 실패로 간주해 `PENDING`을 유지하고 `409`(`UPLOAD_OBJECT_NOT_FOUND`)를 반환해 정상 URL 재시도를 허용합니다.
+  - 크기·ETag(앞뒤 쌍따옴표 `"` 정규화)·MIME 불일치: 변조·손상으로 간주해 `FAILED` 전이 및 `error_message` 감사 기록 후 `422`를 반환하고 후속 `complete`/`download-url` 호출을 `409`로 차단합니다.
+  - `READY` 재호출: `expected_etag` 생략 또는 일치 시 MinIO 왕복 없이 멱등 `200 OK`(불일치 시 `409`)를 반환합니다.
+- **방어 범위 경계(막는 것 vs 못 막는 것)**:
+  - 현재 구조는 경로 탈취, 타 테넌트 접근(`404`), 용량 DoS·헤더 위조(`403`), 인라인 실행 XSS, 메타데이터 불일치 확정을 차단합니다.
+  - 다만 0바이트 오프로딩 특성상 지정 크기와 `text/csv` 헤더를 맞춘 본문 내 악성 페이로드·CSV 수식 인젝션과 미확정 고아 객체 누적은 FastAPI가 직접 검사하지 못하므로, 운영 환경에서는 2-Bucket Quarantine 비동기 스캔 워커와 S3 Lifecycle 만료 정책으로 보완합니다(ADR 0004 확장안).
+
+---
+
+## 29. 공식 동기 `boto3` 선택 근거, `run_in_threadpool` 제한적 비동기화 및 DCL·2-Phase 세션 분리
+
+- **단일 메인 스레드와 `run_in_threadpool`·GIL 해제**:
+  - FastAPI `async def` 엔드포인트는 `uvicorn` 단일 메인 스레드의 `asyncio` 이벤트 루프에서 HTTP 소켓 입출력(`epoll`/`IOCP`)과 모든 코루틴을 `await` 지점마다 교대 실행합니다.
+  - 동기 `boto3`가 블로킹 소켓 시스템콜(`connect`/`recv`)을 메인 스레드에서 직접 호출하면 OS 커널이 이벤트 루프 자체를 정지시킵니다. `run_in_threadpool`은 동기 작업을 별도 OS 워커 스레드 풀(AnyIO 기본 40개)로 위임하며, 워커 스레드가 C 레벨 I/O 대기 중 **CPython GIL을 해제**하므로 메인 루프는 `/health`를 `< 50ms`로 계속 처리합니다(`test_storage_nonblocking.py` 1초 블로킹 실증).
+- **공식 동기 `boto3` 선택 근거와 제한적 비동기 어댑팅 한계**:
+  - AWS 공식 Python SDK는 동기 `boto3`뿐이며, 제3자 `aioboto3`/`aiobotocore`는 `botocore` 버전 핀 충돌과 최신 SigV4·체크섬 정책 반영 지연 위험이 있습니다. Presigned 오프로딩 환경에서는 서버가 짧은 `HEAD`와 로컬 서명만 수행하므로 공식 `boto3` + 스레드풀 격리가 운영 안정성 면에서 유리합니다.
+  - 단, `asyncpg`/`epoll`처럼 단일 스레드가 수천 개 소켓을 대기하는 진정한 비동기가 아니라 **워커 스레드 수(40개)만큼만** 동시 대기가 가능한 제한적 비동기 어댑팅입니다. MinIO 지연 시 스레드 풀 고갈을 막기 위해 `connect_timeout=5s`, `read_timeout=10s`, `retries={"max_attempts": 1}`을 강제합니다.
+- **이중 검사 락(DCL) Lazy 버킷 초기화와 2-Phase 세션 분리**:
+  - `lifespan` 기동 시 `ensure_bucket()`을 강제하면 MinIO 장애가 `/health`·주문·결제 API 기동까지 연쇄 중단시킵니다. `_bucket_ready` 플래그와 `asyncio.Lock` 이중 검사(DCL)로 첫 스토리지 호출 시 1회만 `head_bucket`/`create_bucket`을 수행하고, 다중 인스턴스 경합 오류(`BucketAlreadyOwnedByYou`, `BucketAlreadyExists`)는 멱등 무시합니다.
+  - `complete_upload`는 Phase 1에서 메타데이터만 읽고 DB 세션을 반환해 외부 `head_object` 중 DB 커넥션 점유 수를 **0개**로 유지한 뒤, Phase 2에서 `SELECT ... FOR UPDATE`로 동시 확정 경합을 직렬화합니다.

@@ -7,10 +7,12 @@ from pydantic import BaseModel, ConfigDict
 from oms.core.config import Settings, get_settings
 from oms.core.db import create_engine_from_settings, create_session_factory
 from oms.core.exceptions import register_exception_handlers
+from oms.core.storage import MinioObjectStorage, ObjectStorageClient
 from oms.modules.inventory.router import router as inventory_router
 from oms.modules.orders.router import router as orders_router
 from oms.modules.payments.pg_client import AsyncMockPgClient, PaymentGatewayClient
 from oms.modules.payments.router import router as payments_router
+from oms.modules.settlements.router import router as settlements_router
 
 
 class HealthResponse(BaseModel):
@@ -26,16 +28,19 @@ class HealthResponse(BaseModel):
 def create_app(
     settings: Settings | None = None,
     pg_client: PaymentGatewayClient | None = None,
+    storage_client: ObjectStorageClient | None = None,
 ) -> FastAPI:
     """FastAPI 애플리케이션 인스턴스를 생성한다."""
     resolved = settings or get_settings()
     resolved_pg = pg_client or AsyncMockPgClient()
+    resolved_storage = storage_client or MinioObjectStorage(resolved)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = create_engine_from_settings(resolved)
         app.state.settings = resolved
         app.state.pg_client = resolved_pg
+        app.state.storage_client = resolved_storage
         app.state.engine = engine
         app.state.session_factory = create_session_factory(engine)
         try:
@@ -46,10 +51,12 @@ def create_app(
     app = FastAPI(title=resolved.app_name, version="0.1.0", lifespan=lifespan)
     app.state.settings = resolved
     app.state.pg_client = resolved_pg
+    app.state.storage_client = resolved_storage
     register_exception_handlers(app)
     app.include_router(orders_router)
     app.include_router(inventory_router)
     app.include_router(payments_router)
+    app.include_router(settlements_router)
 
     @app.get("/health", response_model=HealthResponse, tags=["system"])
     async def health() -> HealthResponse:

@@ -112,6 +112,27 @@ class BadGatewayError(AppError):
         super().__init__(status_code=502, code="PG_GATEWAY_ERROR", detail=detail)
 
 
+class UploadObjectNotFoundError(AppError):
+    """Presigned PUT 업로드 완료 전 확정 API가 호출되어 객체가 스토리지에 없을 때 발생."""
+
+    def __init__(self, detail: str = "Uploaded object not found in storage") -> None:
+        super().__init__(status_code=409, code="UPLOAD_OBJECT_NOT_FOUND", detail=detail)
+
+
+class StorageUnavailableError(AppError):
+    """MinIO/S3 연결 실패 또는 게이트웨이 5xx 오류 발생 시 반환."""
+
+    def __init__(self, detail: str = "Object storage service is unavailable") -> None:
+        super().__init__(status_code=502, code="STORAGE_GATEWAY_ERROR", detail=detail)
+
+
+class StorageTimeoutError(AppError):
+    """MinIO/S3 연결 또는 응답 타임아웃 발생 시 반환."""
+
+    def __init__(self, detail: str = "Object storage request timed out") -> None:
+        super().__init__(status_code=504, code="STORAGE_GATEWAY_TIMEOUT", detail=detail)
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """FastAPI 앱에 공통 AppError 예외 핸들러를 등록한다."""
 
