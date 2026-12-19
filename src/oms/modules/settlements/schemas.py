@@ -108,3 +108,26 @@ class DownloadUrlResponse(BaseModel):
     method: Literal["GET"] = "GET"
     expires_in_seconds: int
     expires_at: datetime
+
+
+ExportUploadMode = Literal["SINGLE_PUT", "MULTIPART"]
+
+
+class ExportMonthlyRequest(BaseModel):
+    """월별 정산 원장 CSV 스트리밍 익스포트 요청 스키마."""
+
+    model_config = ConfigDict(frozen=True)
+
+    settlement_month: str = Field(pattern=SETTLEMENT_MONTH_PATTERN)
+
+
+class ExportMonthlyResponse(BaseModel):
+    """월별 정산 원장 CSV 스트리밍 익스포트 완료 응답 스키마."""
+
+    model_config = ConfigDict(frozen=True)
+
+    file: SettlementFileResponse
+    upload_mode: ExportUploadMode
+    part_count: int
+    debit_total: int
+    credit_total: int

@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     presigned_download_ttl_seconds: int = 300
     minio_connect_timeout_seconds: int = 5
     minio_read_timeout_seconds: int = 10
+    # S3/MinIO Multipart 마지막 파트 외 최소 5MiB 제약 및 Core 스트리밍 fetch 청크 행 수
+    export_multipart_part_bytes: int = 5 * 1024 * 1024
+    export_stream_yield_per: int = 1000
 
     # Lease 만료 전까지 중복 요청을 PROCESSING으로 차단하는 기본 시간(초)
     idempotency_lease_seconds: int = 30

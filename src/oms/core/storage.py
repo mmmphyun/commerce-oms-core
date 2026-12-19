@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -17,6 +18,7 @@ from oms.core.config import Settings
 from oms.core.exceptions import AppError, StorageTimeoutError, StorageUnavailableError
 
 _NOT_FOUND_ERROR_CODES = frozenset({"404", "NoSuchKey", "NoSuchBucket", "NotFound"})
+_NO_SUCH_UPLOAD_ERROR_CODES = frozenset({"404", "NoSuchUpload"})
 _BUCKET_EXISTS_ERROR_CODES = frozenset({"BucketAlreadyOwnedByYou", "BucketAlreadyExists"})
 
 
@@ -27,6 +29,14 @@ class ObjectHeadResult:
     etag: str
     content_length: int
     content_type: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class MultipartPart:
+    """S3/MinIO Multipart Upload 완료 파트 메타데이터."""
+
+    part_number: int
+    etag: str
 
 
 def normalize_etag(etag: str) -> str:
@@ -58,6 +68,45 @@ class ObjectStorageClient(Protocol):
         download_filename: str,
         expires_in: int,
     ) -> str: ...
+
+    async def put_object(
+        self,
+        object_key: str,
+        *,
+        body: bytes,
+        content_type: str,
+    ) -> str: ...
+
+    async def create_multipart_upload(
+        self,
+        object_key: str,
+        *,
+        content_type: str,
+    ) -> str: ...
+
+    async def upload_part(
+        self,
+        object_key: str,
+        *,
+        upload_id: str,
+        part_number: int,
+        body: bytes,
+    ) -> MultipartPart: ...
+
+    async def complete_multipart_upload(
+        self,
+        object_key: str,
+        *,
+        upload_id: str,
+        parts: Sequence[MultipartPart],
+    ) -> str: ...
+
+    async def abort_multipart_upload(
+        self,
+        object_key: str,
+        *,
+        upload_id: str,
+    ) -> None: ...
 
 
 def _build_s3_client(settings: Settings, endpoint_url: str) -> Any:
@@ -266,4 +315,176 @@ class MinioObjectStorage:
             content_type=content_type,
             download_filename=download_filename,
             expires_in=expires_in,
+        )
+
+    def _put_object_sync(
+        self,
+        object_key: str,
+        *,
+        body: bytes,
+        content_type: str,
+    ) -> str:
+        try:
+            response = self._internal_client.put_object(
+                Bucket=self._bucket,
+                Key=object_key,
+                Body=body,
+                ContentType=content_type,
+            )
+        except Exception as exc:
+            raise _translate_boto_error(exc) from exc
+        return normalize_etag(str(response.get("ETag", "")))
+
+    async def put_object(
+        self,
+        object_key: str,
+        *,
+        body: bytes,
+        content_type: str,
+    ) -> str:
+        """5MiB 미만 객체를 단일 PUT으로 업로드하고 정규화된 ETag를 반환한다."""
+        return await run_in_threadpool(
+            self._put_object_sync,
+            object_key,
+            body=body,
+            content_type=content_type,
+        )
+
+    def _create_multipart_upload_sync(
+        self,
+        object_key: str,
+        *,
+        content_type: str,
+    ) -> str:
+        try:
+            response = self._internal_client.create_multipart_upload(
+                Bucket=self._bucket,
+                Key=object_key,
+                ContentType=content_type,
+            )
+        except Exception as exc:
+            raise _translate_boto_error(exc) from exc
+        return str(response["UploadId"])
+
+    async def create_multipart_upload(
+        self,
+        object_key: str,
+        *,
+        content_type: str,
+    ) -> str:
+        """Multipart Upload 세션을 생성하고 UploadId를 반환한다."""
+        return await run_in_threadpool(
+            self._create_multipart_upload_sync,
+            object_key,
+            content_type=content_type,
+        )
+
+    def _upload_part_sync(
+        self,
+        object_key: str,
+        *,
+        upload_id: str,
+        part_number: int,
+        body: bytes,
+    ) -> MultipartPart:
+        try:
+            response = self._internal_client.upload_part(
+                Bucket=self._bucket,
+                Key=object_key,
+                UploadId=upload_id,
+                PartNumber=part_number,
+                Body=body,
+            )
+        except Exception as exc:
+            raise _translate_boto_error(exc) from exc
+        return MultipartPart(
+            part_number=part_number,
+            etag=normalize_etag(str(response.get("ETag", ""))),
+        )
+
+    async def upload_part(
+        self,
+        object_key: str,
+        *,
+        upload_id: str,
+        part_number: int,
+        body: bytes,
+    ) -> MultipartPart:
+        """Multipart Upload 파트 1개를 전송하고 파트 번호·ETag를 반환한다."""
+        return await run_in_threadpool(
+            self._upload_part_sync,
+            object_key,
+            upload_id=upload_id,
+            part_number=part_number,
+            body=body,
+        )
+
+    def _complete_multipart_upload_sync(
+        self,
+        object_key: str,
+        *,
+        upload_id: str,
+        parts: Sequence[MultipartPart],
+    ) -> str:
+        multipart_payload = {
+            "Parts": [{"PartNumber": part.part_number, "ETag": f'"{part.etag}"'} for part in parts]
+        }
+        try:
+            response = self._internal_client.complete_multipart_upload(
+                Bucket=self._bucket,
+                Key=object_key,
+                UploadId=upload_id,
+                MultipartUpload=multipart_payload,
+            )
+        except Exception as exc:
+            raise _translate_boto_error(exc) from exc
+        return normalize_etag(str(response.get("ETag", "")))
+
+    async def complete_multipart_upload(
+        self,
+        object_key: str,
+        *,
+        upload_id: str,
+        parts: Sequence[MultipartPart],
+    ) -> str:
+        """업로드된 파트 목록을 병합 확정하고 최종 복합 ETag를 반환한다."""
+        return await run_in_threadpool(
+            self._complete_multipart_upload_sync,
+            object_key,
+            upload_id=upload_id,
+            parts=parts,
+        )
+
+    def _abort_multipart_upload_sync(
+        self,
+        object_key: str,
+        *,
+        upload_id: str,
+    ) -> None:
+        try:
+            self._internal_client.abort_multipart_upload(
+                Bucket=self._bucket,
+                Key=object_key,
+                UploadId=upload_id,
+            )
+        except ClientError as exc:
+            error_code, http_status = _extract_error_code_and_status(exc)
+            # 이미 완료·취소된 UploadId 정리는 멱등 성공으로 간주해 이중 오류를 방지한다.
+            if error_code in _NO_SUCH_UPLOAD_ERROR_CODES or http_status == 404:
+                return
+            raise _translate_boto_error(exc) from exc
+        except Exception as exc:
+            raise _translate_boto_error(exc) from exc
+
+    async def abort_multipart_upload(
+        self,
+        object_key: str,
+        *,
+        upload_id: str,
+    ) -> None:
+        """실패한 Multipart Upload 세션을 중단해 고아 파트 누적을 방지한다."""
+        await run_in_threadpool(
+            self._abort_multipart_upload_sync,
+            object_key,
+            upload_id=upload_id,
         )

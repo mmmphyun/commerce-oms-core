@@ -358,3 +358,50 @@
 - **이중 검사 락(DCL) Lazy 버킷 초기화와 2-Phase 세션 분리**:
   - `lifespan` 기동 시 `ensure_bucket()`을 강제하면 MinIO 장애가 `/health`·주문·결제 API 기동까지 연쇄 중단시킵니다. `_bucket_ready` 플래그와 `asyncio.Lock` 이중 검사(DCL)로 첫 스토리지 호출 시 1회만 `head_bucket`/`create_bucket`을 수행하고, 다중 인스턴스 경합 오류(`BucketAlreadyOwnedByYou`, `BucketAlreadyExists`)는 멱등 무시합니다.
   - `complete_upload`는 Phase 1에서 메타데이터만 읽고 DB 세션을 반환해 외부 `head_object` 중 DB 커넥션 점유 수를 **0개**로 유지한 뒤, Phase 2에서 `SELECT ... FOR UPDATE`로 동시 확정 경합을 직렬화합니다.
+
+---
+
+## Part 8: DB 원장 `O(chunk)` 스트리밍·5MiB 지연 Multipart·PostgreSQL 선택도 기반 실행 계획
+
+## 30. PostgreSQL `IDENTITY` 비순차 커밋, `REPEATABLE READ READ ONLY` 서버 커서 및 `VACUUM` Horizon 한계
+
+- **`IDENTITY` 시퀀스 비순차 커밋과 Keyset Pagination 누락 위험**:
+  - PostgreSQL `IDENTITY` 시퀀스는 롤백 대상이 아닌 **트랜잭션 비종속 카운터**입니다. `INSERT` 락 경합을 피하기 위해 번호는 삽입 시점에 즉시 발급되지만 `COMMIT` 시점은 각 트랜잭션마다 다릅니다.
+  - 따라서 Tx A(`id=100`)가 Tx B(`id=101`)보다 늦게 커밋될 수 있습니다. Keyset Pagination(`WHERE id > :last_id`)을 페이지별 별도 트랜잭션으로 끊어 실행하면, 1페이지가 `id=101`까지 읽고 지나간 뒤 커밋된 `id=100` 행을 2페이지에서 영구 누락해 CSV `차변 != 대변` 스냅샷 오염이 발생합니다.
+- **단일 `REPEATABLE READ READ ONLY` MVCC 스냅샷과 Core 서버 커서**:
+  - `MonthlyLedgerExporter`는 스트리밍 전체를 단일 `REPEATABLE READ` + `SET TRANSACTION READ ONLY` 트랜잭션에서 수행해 시작 시점의 MVCC 스냅샷을 고정하고 비순차 커밋 누락을 0건으로 차단합니다.
+  - ORM 인스턴스 생성과 Identity Map 메모리 누적을 없애기 위해 SQLAlchemy Core 테이블 컬럼만 선택하고, `conn.stream(yield_per=1000)` 서버 커서(`DECLARE`/`FETCH`)로 1,000행 단위 청크만 읽어 처리합니다.
+  - **CI Run #50440235934 실측**: `settlement_ledger` 50,000행(`9.60 MiB` CSV) 익스포트가 `2.243s`, `tracemalloc` 피크 메모리 **`17.71 MiB`**(`32 MiB` 상한 이내)로 완료되었습니다.
+- **장기 스냅샷의 `VACUUM` Horizon 한계와 운영 확장**:
+  - `REPEATABLE READ` 트랜잭션이 Primary DB에서 수 분 이상 열려 있으면 PostgreSQL이 그 시점 이후 발생한 Dead Tuple을 `VACUUM`하지 못해 테이블 팽창(Bloat)이 진행됩니다.
+  - 수백만 행 규모의 실운영 환경에서는 HTTP 타임아웃 회피와 Primary 보호를 위해 `exporter.py` 코어를 전용 비동기 워커(`202 Accepted` + 큐)로 옮기고 Read Replica에서 스트리밍하도록 분리합니다(ADR 0001/0004).
+
+---
+
+## 31. S3/MinIO Multipart 5MiB 제약(`EntityTooSmall`), 지연 전환 및 고아 파트 수명주기
+
+- **5MiB 프로토콜 제약과 지연 Multipart 전환**:
+  - S3/MinIO Multipart Upload 규격은 마지막 파트를 제외한 모든 업로딩 파트가 최소 **5MiB(`5,242,880`B)** 이상이어야 하며, 미만 시 병합(`complete_multipart_upload`) 단계에서 `EntityTooSmall` 오류가 발생합니다.
+  - `ChunkedObjectWriter`는 `bytearray` 버퍼에 1,000행 단위 CSV 바이트를 누적합니다. 5MiB 도달 전 EOF가 오면(소량 월·0행 헤더 전용 CSV 포함) `create_multipart_upload` 오버헤드 없이 단일 `put_object`로 1 RTT 전송합니다.
+  - 버퍼가 5MiB에 도달하는 순간에만 `create_multipart_upload`를 지연 시작하고 정확히 5MiB씩 `upload_part` 후 버퍼를 비워 메모리를 `O(5MiB)` 상수로 고정합니다(50,000행 실측: `9.60 MiB`, `MULTIPART 2 parts`).
+- **UTF-8 무BOM CSV와 0행 정산월 불변 스냅샷**:
+  - UTF-8 BOM(`\xef\xbb\xbf`)은 구형 Excel 자동 감지에 유리하나 Python `csv`·pandas·SQL `COPY` 파이프라인에서 첫 컬럼명 파싱 오류를 유발합니다. 따라서 UTF-8(무BOM) + RFC 4180(`lineterminator="\n"`)을 표준으로 채택합니다.
+  - 원장 행이 0건인 정산월도 헤더 행만 포함한 CSV를 업로드해 `READY(row_count=0)`로 확정함으로써 "해당 월 거래 없음"을 불변 스냅샷으로 감사·다운로드할 수 있게 합니다.
+- **미완성 고아 파트 누수와 `abort_multipart_upload` 정리**:
+  - Multipart가 시작된 뒤 `complete`나 `abort` 없이 중단되면 미완성 파트가 일반 `LIST`/`GET`에는 노출되지 않은 채 스토리지 디스크와 과금을 영구 점유합니다.
+  - 스트리밍·업로드 예외 발생 시 즉시 `abort_multipart_upload`(`404`/`NoSuchUpload`는 멱등 무시)를 호출하고 별도 DB 세션에서 `settlement_files(status='FAILED', error_message=...)`를 기록합니다. 실운영 버킷에는 `AbortIncompleteMultipartUpload` Lifecycle 규칙을 이중 안전망으로 병행합니다.
+
+---
+
+## 32. PostgreSQL 비용 기반 옵티마이저 선택도 실측(`pk Index Scan` vs `Bitmap Index Scan` vs `Seq Scan`)
+
+- **CI Run #50440235934 `EXPLAIN (ANALYZE, BUFFERS)` 실측 결과 (`54,000`행: `2026-12` `50,000`행 + `2026-11` `4,000`행)**:
+  - **고비중 구간(`2026-12`, 92.6%)**: `Index Scan`(`pk_settlement_ledger`, `1,252` blocks, `Hit=1252`, `Read=0`, `9.862ms`, `Sort` 0회).
+  - **다월·다테넌트 선택도 구간(`2026-11`, 7.4%)**: `Sort -> Bitmap Heap Scan -> Bitmap Index Scan`(`idx_ledger_tenant_month_id`, **`129` blocks**, `Hit=129`, `Read=0`, **`1.899ms`**).
+  - **강제 Seq Scan 대조군(`2026-11`, `enable_indexscan=off`, `enable_bitmapscan=off`)**: `Sort -> Seq Scan`(**`1,103` blocks**, `Hit=1103`, `Read=0`, **`6.079ms`**).
+- **선택도별 옵티마이저 판단 근거**:
+  - 테이블의 92.6%를 `id ASC`로 조회할 때는 복합 인덱스(`UUID 16B + CHAR(7) + BIGINT 8B`)보다 8바이트 `BIGINT` PK B-Tree를 순회하며 필터링하는 비용이 더 작아 옵티마이저가 `pk_settlement_ledger`를 선택합니다.
+  - 반면 특정 테넌트·정산월 비중이 낮은 실운영 다월·다테넌트 분포(7.4%)에서는 `idx_ledger_tenant_month_id`가 강제 `Seq Scan` 대비 버퍼 블록 **8.55배 절감**, 실행 시간 **3.2배 단축**을 달성합니다.
+- **`Bitmap Index Scan`에 `Sort`가 수반되는 이유**:
+  - 일반 `Index Scan`은 B-Tree 키 순서(`id ASC`)대로 힙 페이지를 개별 왕복하므로 힙 물리 순서가 분산돼 있으면 랜덤 I/O가 증가합니다.
+  - `Bitmap Index Scan`은 인덱스에서 대상 힙 페이지 번호(TID)를 비트맵으로 먼저 수집한 뒤 **물리 디스크 순서대로 순차 읽기(`Bitmap Heap Scan`)**해 랜덤 I/O를 제거합니다. 이 과정에서 인덱스 정렬 순서가 해제되므로 필터링된 소수 행(4,000행)만 메모리 내에서 고속 `Sort`합니다.
