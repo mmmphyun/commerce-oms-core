@@ -17,13 +17,24 @@ from oms.core.storage import MinioObjectStorage
 from oms.modules.settlements.exporter import MonthlyLedgerExporter
 from oms.modules.settlements.file_service import build_download_filename
 
+EXPLAIN_EXPORT_SQL = """
+EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+SELECT id, journal_id, order_id, payment_tx_id,
+       event_type, account_code, entry_side, amount,
+       settlement_month, recorded_at
+FROM settlement_ledger
+WHERE tenant_id = :tenant_id
+  AND settlement_month = :settlement_month
+ORDER BY id ASC
+"""
+
 
 async def _seed_ledger_rows(
     session: AsyncSession,
     *,
     target_journals: int,
     noise_journals: int,
-) -> tuple[UUID, str]:
+) -> tuple[UUID, str, str]:
     tenant_id = uuid4()
     order_id = uuid4()
     tx_id = uuid4()
@@ -111,7 +122,7 @@ async def _seed_ledger_rows(
     await session.commit()
     await session.execute(text("ANALYZE settlement_ledger;"))
     await session.commit()
-    return tenant_id, "2026-12"
+    return tenant_id, "2026-12", "2026-11"
 
 
 async def test_monthly_export_50k_rows_streaming_memory_and_index_plan(
@@ -119,36 +130,47 @@ async def test_monthly_export_50k_rows_streaming_memory_and_index_plan(
     db_engine: AsyncEngine,
 ) -> None:
     target_journals = 25_000
+    noise_journals = 2_000
     expected_rows = target_journals * 2
     expected_side_total = target_journals * 10_000
-    tenant_id, target_month = await _seed_ledger_rows(
+    tenant_id, target_month, selective_month = await _seed_ledger_rows(
         db_session,
         target_journals=target_journals,
-        noise_journals=2_000,
+        noise_journals=noise_journals,
     )
 
-    explain_raw = (
-        await db_session.execute(
-            text(
-                """
-                EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
-                SELECT id, journal_id, order_id, payment_tx_id,
-                       event_type, account_code, entry_side, amount,
-                       settlement_month, recorded_at
-                FROM settlement_ledger
-                WHERE tenant_id = :tenant_id
-                  AND settlement_month = :settlement_month
-                ORDER BY id ASC
-                """
-            ),
-            {"tenant_id": tenant_id, "settlement_month": target_month},
-        )
-    ).scalar_one()
-    explain_summary = extract_explain_summary(explain_raw)
+    session_factory = create_session_factory(db_engine)
+    async with session_factory() as exp_session:
+        high_sel_raw = (
+            await exp_session.execute(
+                text(EXPLAIN_EXPORT_SQL),
+                {"tenant_id": tenant_id, "settlement_month": target_month},
+            )
+        ).scalar_one()
+        selective_raw = (
+            await exp_session.execute(
+                text(EXPLAIN_EXPORT_SQL),
+                {"tenant_id": tenant_id, "settlement_month": selective_month},
+            )
+        ).scalar_one()
+
+    async with session_factory() as seq_session:
+        async with seq_session.begin():
+            await seq_session.execute(text("SET LOCAL enable_indexscan = off"))
+            await seq_session.execute(text("SET LOCAL enable_bitmapscan = off"))
+            forced_seq_raw = (
+                await seq_session.execute(
+                    text(EXPLAIN_EXPORT_SQL),
+                    {"tenant_id": tenant_id, "settlement_month": selective_month},
+                )
+            ).scalar_one()
+
+    high_sel_plan = extract_explain_summary(high_sel_raw)
+    selective_plan = extract_explain_summary(selective_raw)
+    forced_seq_plan = extract_explain_summary(forced_seq_raw)
 
     settings = get_settings()
     storage = MinioObjectStorage(settings)
-    session_factory = create_session_factory(db_engine)
 
     await storage.ensure_bucket()
     gc.collect()
@@ -170,19 +192,8 @@ async def test_monthly_export_50k_rows_streaming_memory_and_index_plan(
     peak_mib = peak_bytes / (1024 * 1024)
     csv_mib = (resp.file.size_bytes or 0) / (1024 * 1024)
 
-    table = format_markdown_table(
-        [
-            "Rows",
-            "CSV (MiB)",
-            "Mode",
-            "Parts",
-            "Elapsed (s)",
-            "Peak Memory (MiB)",
-            "EXPLAIN Indexes",
-            "EXPLAIN Nodes",
-            "Total Blocks",
-            "EXPLAIN (ms)",
-        ],
+    export_table = format_markdown_table(
+        ["Rows", "CSV (MiB)", "Mode", "Parts", "Elapsed (s)", "Peak Memory (MiB)"],
         [
             [
                 str(resp.file.row_count),
@@ -191,17 +202,53 @@ async def test_monthly_export_50k_rows_streaming_memory_and_index_plan(
                 str(resp.part_count),
                 f"{elapsed_seconds:.3f}",
                 f"{peak_mib:.2f}",
-                ", ".join(explain_summary.index_names) or "none",
-                " -> ".join(explain_summary.node_types),
-                str(explain_summary.total_blocks),
-                f"{explain_summary.execution_time_ms:.3f}",
             ]
         ],
     )
-    print("\n" + table + "\n")
+    explain_table = format_markdown_table(
+        ["Slice", "Plan Nodes", "Indexes", "Hit Blocks", "Read Blocks", "Total Blocks", "ms"],
+        [
+            [
+                "2026-12 (50k/54k, 92.6%)",
+                " -> ".join(high_sel_plan.node_types),
+                ", ".join(high_sel_plan.index_names) or "-",
+                str(high_sel_plan.shared_hit_blocks),
+                str(high_sel_plan.shared_read_blocks),
+                str(high_sel_plan.total_blocks),
+                f"{high_sel_plan.execution_time_ms:.3f}",
+            ],
+            [
+                "2026-11 (4k/54k, 7.4%)",
+                " -> ".join(selective_plan.node_types),
+                ", ".join(selective_plan.index_names) or "-",
+                str(selective_plan.shared_hit_blocks),
+                str(selective_plan.shared_read_blocks),
+                str(selective_plan.total_blocks),
+                f"{selective_plan.execution_time_ms:.3f}",
+            ],
+            [
+                "2026-11 Forced Seq Scan",
+                " -> ".join(forced_seq_plan.node_types),
+                ", ".join(forced_seq_plan.index_names) or "-",
+                str(forced_seq_plan.shared_hit_blocks),
+                str(forced_seq_plan.shared_read_blocks),
+                str(forced_seq_plan.total_blocks),
+                f"{forced_seq_plan.execution_time_ms:.3f}",
+            ],
+        ],
+    )
+    print("\n[BENCHMARK EXPORT] 50,000행 스트리밍·tracemalloc 실측\n" + export_table)
+    print("\n[BENCHMARK EXPLAIN] 선택도별 인덱스 vs 강제 Seq Scan 대조\n" + explain_table + "\n")
 
-    assert "idx_ledger_tenant_month_id" in explain_summary.index_names
-    assert "Sort" not in explain_summary.node_types
+    assert "Sort" not in high_sel_plan.node_types
+    assert any(
+        idx in high_sel_plan.index_names
+        for idx in ("pk_settlement_ledger", "idx_ledger_tenant_month_id")
+    )
+    assert "idx_ledger_tenant_month_id" in selective_plan.index_names
+    assert "Sort" not in selective_plan.node_types
+    assert selective_plan.total_blocks < forced_seq_plan.total_blocks
+
     assert resp.upload_mode == "MULTIPART"
     assert resp.part_count >= 2
     assert resp.file.status == "READY"
